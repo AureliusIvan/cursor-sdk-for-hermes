@@ -24,20 +24,28 @@ echo "✓ unit   → $SYSTEMD_USER_DIR/hermes-cursor-proxy.service"
 # 3. Env file scaffold (don't overwrite if it already has a key)
 ENV_DIR="$HOME/.config/hermes-cursor-proxy"
 ENV_FILE="$ENV_DIR/env"
-mkdir -p "$ENV_DIR"
+( umask 077 && mkdir -p "$ENV_DIR" )
 chmod 700 "$ENV_DIR"
 if [[ ! -f "$ENV_FILE" ]]; then
-    cat > "$ENV_FILE" <<'EOF'
+    ( umask 077 && cat > "$ENV_FILE" <<EOF
 # Hermes ↔ Cursor proxy environment.
 # Set CURSOR_API_KEY to your Cursor API key (or leave blank and pass
 # Authorization: Bearer <key> on each request).
 CURSOR_API_KEY=
-# Optional overrides:
+
+# REQUIRED: the directory Composer is allowed to operate on. The proxy
+# refuses to start without this so it can't accidentally edit files in
+# your whole home dir. Point at the repo you want Composer to work in.
+HERMES_CURSOR_PROXY_CWD=$HOME
+
+# Optional:
 # HERMES_CURSOR_PROXY_PORT=8765
-# HERMES_CURSOR_PROXY_CWD=/home/you/some/repo
+# HERMES_CURSOR_PROXY_NO_CACHE=1   # disable sqlite session cache
+# HERMES_CURSOR_PROXY_STRICT_MODELS=1   # reject anything outside the allowlist
 EOF
+    )
     chmod 600 "$ENV_FILE"
-    echo "✓ env    → $ENV_FILE  (edit me to add CURSOR_API_KEY)"
+    echo "✓ env    → $ENV_FILE  (edit me to add CURSOR_API_KEY + adjust _CWD)"
 else
     echo "· env    → $ENV_FILE  (already exists, left alone)"
 fi

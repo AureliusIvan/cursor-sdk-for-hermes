@@ -1,19 +1,29 @@
 """Conversation → Cursor agent_id cache.
 
-Hermes sends the full chat history on every request. We map the *prior*
-history (everything except the final user message) to a Cursor `agent_id`
-so the next turn can `AsyncAgent.resume(agent_id)` instead of recreating
-the agent and re-feeding the whole transcript.
+We map a conversation identity to a Cursor `agent_id` so the next turn can
+`AsyncClient.resume_agent(agent_id)` instead of recreating the agent and
+re-feeding the whole transcript every time.
 
-Backing store is a single sqlite file under $HERMES_CURSOR_PROXY_HOME
-(defaults to ~/.cache/hermes-cursor-proxy/sessions.db). Pure key/value;
-no schema migrations to worry about.
+**Key design.** Hermes injects fresh timestamps into the system prompt, may
+compact mid-conversation, and re-sends the full history every turn. So a
+naive SHA-256 of "all prior messages" would flip every turn and the resume
+path would never hit. Instead, the key anchors on the *first user message*
+of the conversation, which is stable for its entire lifetime. Different
+conversations with identical opening lines collide — accepted risk on a
+single-user laptop.
+
+Set `HERMES_CURSOR_PROXY_NO_CACHE=1` to disable persistence entirely.
+
+Backing store is a single sqlite file with restrictive permissions (0600,
+under a 0700 parent dir) at `$HERMES_CURSOR_PROXY_HOME/sessions.db` (default
+`~/.cache/hermes-cursor-proxy/`).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -21,52 +31,102 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
+log = logging.getLogger("hermes-cursor-proxy.sessions")
+
 _DEFAULT_HOME = Path.home() / ".cache" / "hermes-cursor-proxy"
 _LOCK = threading.Lock()
+_CONN: sqlite3.Connection | None = None
+
+
+def _disabled() -> bool:
+    return os.environ.get("HERMES_CURSOR_PROXY_NO_CACHE", "").strip() in ("1", "true", "yes")
 
 
 def _db_path() -> Path:
     home = Path(os.environ.get("HERMES_CURSOR_PROXY_HOME", str(_DEFAULT_HOME)))
-    home.mkdir(parents=True, exist_ok=True)
-    return home / "sessions.db"
+    # umask 0o077 only affects new creations; explicit chmod handles
+    # pre-existing dirs/files.
+    old_umask = os.umask(0o077)
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+    finally:
+        os.umask(old_umask)
+    try:
+        os.chmod(home, 0o700)
+    except OSError:
+        pass
+    db = home / "sessions.db"
+    return db
 
 
 def _conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(_db_path(), isolation_level=None, check_same_thread=False)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS sessions ("
-        "  key TEXT PRIMARY KEY,"
-        "  agent_id TEXT NOT NULL,"
-        "  model TEXT,"
-        "  updated_at INTEGER NOT NULL"
-        ")"
-    )
-    return conn
+    """Lazily build a single module-level connection. Safe under the asyncio
+    event loop because every call site wraps it in ``asyncio.to_thread``."""
+    global _CONN
+    if _CONN is not None:
+        return _CONN
+    with _LOCK:
+        if _CONN is not None:
+            return _CONN
+        db = _db_path()
+        conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS sessions ("
+            "  key TEXT PRIMARY KEY,"
+            "  agent_id TEXT NOT NULL,"
+            "  model TEXT,"
+            "  updated_at INTEGER NOT NULL"
+            ")"
+        )
+        try:
+            os.chmod(db, 0o600)
+        except OSError:
+            pass
+        _CONN = conn
+        return conn
 
 
 def conv_key(messages: Iterable[dict[str, Any]]) -> str:
-    """Hash a conversation prefix (everything before the final user turn).
+    """Stable anchor key for a whole conversation.
 
-    We strip the trailing user message because that *is* the current ask;
-    the prior turns are what identifies "the same conversation as last time".
+    Strategy: SHA-256 of the **first user message** content. Survives system-
+    prompt rotation, timestamp injection, compaction, and tool-result message
+    insertion — all of which would invalidate a full-prefix hash but which
+    Hermes does routinely.
+
+    If no user message exists yet (system-only request), fall back to hashing
+    the joined system content — this is rare and the worst case is just a
+    one-time cold start.
     """
     msgs = list(messages)
-    if msgs and msgs[-1].get("role") == "user":
-        prior = msgs[:-1]
-    else:
-        prior = msgs
-    # Only role + content; ignore name/tool_call_id/etc which Hermes may
-    # decorate but don't change conversation identity.
-    payload = json.dumps(
-        [{"role": m.get("role"), "content": m.get("content")} for m in prior],
-        sort_keys=True,
-        ensure_ascii=False,
+    for m in msgs:
+        if (m.get("role") or "").lower() == "user":
+            payload = _content_str(m.get("content"))
+            return "u:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    sys_payload = "\n\n".join(
+        _content_str(m.get("content")) for m in msgs if (m.get("role") or "").lower() == "system"
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return "s:" + hashlib.sha256(sys_payload.encode("utf-8")).hexdigest()
+
+
+def _content_str(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return json.dumps(content, sort_keys=True, ensure_ascii=False)
+    return str(content)
+
+
+# ---- public API (blocking — call via asyncio.to_thread from async code) ----
 
 
 def get(key: str) -> str | None:
-    with _LOCK, _conn() as conn:
+    if _disabled():
+        return None
+    conn = _conn()
+    with _LOCK:
         row = conn.execute(
             "SELECT agent_id FROM sessions WHERE key = ?", (key,)
         ).fetchone()
@@ -74,7 +134,10 @@ def get(key: str) -> str | None:
 
 
 def put(key: str, agent_id: str, model: str | None = None) -> None:
-    with _LOCK, _conn() as conn:
+    if _disabled():
+        return
+    conn = _conn()
+    with _LOCK:
         conn.execute(
             "INSERT OR REPLACE INTO sessions(key, agent_id, model, updated_at) "
             "VALUES (?, ?, ?, ?)",
@@ -83,5 +146,19 @@ def put(key: str, agent_id: str, model: str | None = None) -> None:
 
 
 def forget(key: str) -> None:
-    with _LOCK, _conn() as conn:
+    if _disabled():
+        return
+    conn = _conn()
+    with _LOCK:
         conn.execute("DELETE FROM sessions WHERE key = ?", (key,))
+
+
+def shutdown() -> None:
+    global _CONN
+    with _LOCK:
+        if _CONN is not None:
+            try:
+                _CONN.close()
+            except Exception:
+                pass
+            _CONN = None

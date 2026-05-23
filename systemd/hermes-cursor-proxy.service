@@ -5,19 +5,36 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# CURSOR_API_KEY is expected to live in ~/.config/hermes-cursor-proxy/env
-# (chmod 600). EnvironmentFile=- means "skip silently if absent" so the
-# service can still come up and emit a clear 401 from the HTTP layer.
+# CURSOR_API_KEY + HERMES_CURSOR_PROXY_CWD live in ~/.config/hermes-cursor-proxy/env
+# (chmod 0600). EnvironmentFile=- means "skip silently if absent" so the
+# service can still come up and emit a clear 401/500 from the HTTP layer.
 EnvironmentFile=-%h/.config/hermes-cursor-proxy/env
+# These Environment= directives apply AFTER the EnvironmentFile, so they
+# override anything in the env file — keeping the bind address locked to
+# loopback even if the user accidentally puts HERMES_CURSOR_PROXY_HOST=...
+# in their env file. (The proxy also hard-fails in code on non-loopback.)
 Environment=HERMES_CURSOR_PROXY_HOST=127.0.0.1
 Environment=HERMES_CURSOR_PROXY_PORT=8765
 ExecStart=%h/tools/hermes-plugins/proxy/.venv/bin/hermes-cursor-proxy
 Restart=on-failure
 RestartSec=3
-# Loopback-only; no need for broader sandbox tightening, but keep the
-# process from doing anything surprising.
+
+# Hardening
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+# Need write access for the sessions cache, the env-file dir's logs, and
+# whatever workspace cursor-sdk is operating on. Append more ReadWritePaths
+# via a drop-in if HERMES_CURSOR_PROXY_CWD points elsewhere and you want
+# Composer to actually edit files there.
+ReadWritePaths=%h/.cache/hermes-cursor-proxy %h/.config/hermes-cursor-proxy
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressAllow=localhost
+IPAddressDeny=any
 
 [Install]
 WantedBy=default.target

@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 
 from providers import register_provider
-from providers.base import ProviderProfile
+from providers.base import OMIT_TEMPERATURE, ProviderProfile
 
 # Override with HERMES_CURSOR_PROXY_URL if the proxy is bound elsewhere.
 _PROXY_BASE = os.environ.get(
@@ -30,16 +30,15 @@ cursor_composer = ProviderProfile(
     env_vars=("CURSOR_API_KEY",),
     base_url=_PROXY_BASE,
     auth_type="api_key",
-    # Proxy serves /v1/models too, but the live catalog only reflects what the
-    # proxy is configured to expose. Keep a static fallback for the picker.
     fallback_models=(
         "composer-2.5",
         "composer-fast",
     ),
     default_aux_model="composer-fast",
-    # Composer doesn't accept the typical OpenAI temperature/top-p knobs — the
-    # proxy will drop them, but mark this so Hermes doesn't try to drive them.
-    fixed_temperature=None,
+    # Composer manages its own sampling — omit temperature entirely rather
+    # than letting Hermes pass a default. (None on this field means "use
+    # caller default"; OMIT_TEMPERATURE actually suppresses.)
+    fixed_temperature=OMIT_TEMPERATURE,
     supports_health_check=True,
 )
 

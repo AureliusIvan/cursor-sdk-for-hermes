@@ -1,17 +1,31 @@
-"""FastAPI app exposing OpenAI chat-completions backed by cursor-sdk."""
+"""FastAPI app exposing OpenAI chat-completions backed by cursor-sdk.
+
+One ``AsyncClient`` is spawned at startup via ``launch_bridge`` (which fires
+a long-running bridge subprocess) and reused across requests. Per-request we
+either ``client.resume_agent(agent_id)`` from our sqlite cache, or
+``client.create_agent(...)`` if cold. Agents are closed after every run so
+we don't leak handles.
+
+Composer runs its own tools internally; we surface them as inline text
+annotations instead of synthesising Hermes-side ``tool_calls``.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from cursor_sdk import AsyncAgent, LocalAgentOptions, ModelSelection
+from cursor_sdk import AsyncClient, LocalAgentOptions, ModelSelection
+from cursor_sdk import errors as cursor_errors
 
 from . import sessions
 from .bridge import (
@@ -23,11 +37,102 @@ from .bridge import (
     render_initial_prompt,
 )
 
-log = logging.getLogger("hermes-cursor-proxy")
+log = logging.getLogger("hermes-cursor-proxy.app")
 
 _ALLOWED_MODELS = ("composer-2.5", "composer-fast")
+_STRICT_MODELS = os.environ.get("HERMES_CURSOR_PROXY_STRICT_MODELS", "").strip() in ("1", "true", "yes")
 
-app = FastAPI(title="hermes-cursor-proxy", version="0.1.0")
+
+def _resolve_cwd() -> Path:
+    raw = os.environ.get("HERMES_CURSOR_PROXY_CWD", "").strip()
+    if not raw:
+        raise RuntimeError(
+            "HERMES_CURSOR_PROXY_CWD is required — set it to the repo/dir "
+            "Composer should operate on. Refusing to default to the proxy's "
+            "own cwd (would expose your entire home dir to Composer)."
+        )
+    p = Path(raw).expanduser()
+    if not p.is_dir():
+        raise RuntimeError(f"HERMES_CURSOR_PROXY_CWD does not exist: {p}")
+    return p
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    cwd = _resolve_cwd()
+    log.info("launching cursor-sdk bridge in workspace=%s", cwd)
+    client = await AsyncClient.launch_bridge(workspace=str(cwd))
+    app.state.sdk_client = client
+    app.state.cwd = cwd
+    try:
+        yield
+    finally:
+        log.info("shutting down cursor-sdk bridge")
+        try:
+            await client.shutdown()
+        except Exception:
+            log.exception("client.shutdown failed")
+        try:
+            await client.aclose()
+        except Exception:
+            log.exception("client.aclose failed")
+        sessions.shutdown()
+
+
+app = FastAPI(title="hermes-cursor-proxy", version="0.1.0", lifespan=lifespan)
+
+
+# ---- OpenAI-shaped error envelope ----------------------------------------
+
+
+def _openai_error(status: int, message: str, etype: str = "invalid_request_error",
+                  code: str | None = None) -> JSONResponse:
+    return JSONResponse(
+        status_code=status,
+        content={"error": {"message": message, "type": etype, "code": code}},
+    )
+
+
+@app.exception_handler(HTTPException)
+async def _http_exception_handler(_req: Request, exc: HTTPException) -> JSONResponse:
+    etype = "invalid_request_error" if exc.status_code < 500 else "internal_error"
+    return _openai_error(exc.status_code, str(exc.detail), etype)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_handler(_req: Request, exc: RequestValidationError) -> JSONResponse:
+    return _openai_error(400, f"invalid request body: {exc.errors()}", "invalid_request_error")
+
+
+# Map cursor_sdk error classes → (http_status, openai_error_type). The
+# message returned to the caller is just the class name; the full exception
+# string may contain headers (and thus the API key) and is logged but not
+# echoed back.
+_CURSOR_ERROR_MAP: tuple[tuple[type, int, str], ...] = (
+    (cursor_errors.AuthenticationError, 401, "authentication_error"),
+    (cursor_errors.PermissionDeniedError, 403, "permission_error"),
+    (cursor_errors.RateLimitError, 429, "rate_limit_error"),
+    (cursor_errors.NotFoundError, 404, "not_found_error"),
+    (cursor_errors.BadRequestError, 400, "invalid_request_error"),
+    (cursor_errors.APITimeoutError, 504, "timeout_error"),
+    (cursor_errors.NetworkError, 502, "network_error"),
+    (cursor_errors.InternalServerError, 502, "upstream_error"),
+)
+
+
+@app.exception_handler(Exception)
+async def _unhandled_handler(_req: Request, exc: Exception) -> JSONResponse:
+    # Never leak the exception's str() — it may include headers (with API
+    # keys) from underlying SDK errors. Log full trace; return type-name only.
+    for cls, status, etype in _CURSOR_ERROR_MAP:
+        if isinstance(exc, cls):
+            log.warning("cursor error: %s", type(exc).__name__)
+            return _openai_error(status, type(exc).__name__, etype)
+    log.exception("unhandled error: %s", type(exc).__name__)
+    return _openai_error(500, type(exc).__name__, "internal_error")
+
+
+# ---- request helpers -----------------------------------------------------
 
 
 def _resolve_api_key(req: Request) -> str:
@@ -41,16 +146,17 @@ def _resolve_api_key(req: Request) -> str:
         return key
     raise HTTPException(
         status_code=401,
-        detail="No Cursor API key: send Authorization: Bearer <key> or export CURSOR_API_KEY.",
+        detail="No Cursor API key: send Authorization: Bearer <key> or set CURSOR_API_KEY.",
     )
 
 
-def _resolve_cwd() -> Path:
-    raw = os.environ.get("HERMES_CURSOR_PROXY_CWD") or os.getcwd()
-    p = Path(raw).expanduser()
-    if not p.is_dir():
-        raise HTTPException(500, f"HERMES_CURSOR_PROXY_CWD does not exist: {p}")
-    return p
+# ---- routes --------------------------------------------------------------
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    ready = getattr(app.state, "sdk_client", None) is not None
+    return {"status": "ok" if ready else "starting"}
 
 
 @app.get("/v1/models")
@@ -65,11 +171,6 @@ async def list_models() -> dict[str, Any]:
     }
 
 
-@app.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
-
-
 @app.post("/v1/chat/completions")
 async def chat_completions(req: Request) -> Any:
     body = await req.json()
@@ -79,43 +180,61 @@ async def chat_completions(req: Request) -> Any:
 
     model_id = body.get("model") or "composer-2.5"
     if model_id not in _ALLOWED_MODELS:
-        # Don't be strict — let Cursor reject if invalid, but log.
+        if _STRICT_MODELS:
+            raise HTTPException(400, f"unknown model: {model_id}")
         log.info("non-standard model requested: %s", model_id)
 
     stream = bool(body.get("stream"))
+    include_usage = bool(
+        (body.get("stream_options") or {}).get("include_usage")
+    )
     api_key = _resolve_api_key(req)
-    cwd = _resolve_cwd()
+
+    sdk_client: AsyncClient = app.state.sdk_client
+    cwd: Path = app.state.cwd
 
     key = sessions.conv_key(messages)
-    cached_agent_id = sessions.get(key)
+    cached_agent_id = await asyncio.to_thread(sessions.get, key)
 
+    agent = None
     if cached_agent_id:
         try:
-            agent = await AsyncAgent.resume(cached_agent_id, api_key=api_key)
+            agent = await sdk_client.resume_agent(cached_agent_id)
             send_text = latest_user_text(messages) or render_initial_prompt(messages)
-            log.info("resume agent_id=%s", cached_agent_id)
+            log.info("resume agent_id=%s key=%s", cached_agent_id, key[:12])
         except Exception as exc:
-            log.warning("resume failed (%s); falling back to fresh create", exc)
-            sessions.forget(key)
-            cached_agent_id = None
+            log.warning("resume failed (%s); falling back to create", type(exc).__name__)
+            await asyncio.to_thread(sessions.forget, key)
+            agent = None
 
-    if not cached_agent_id:
-        agent = await AsyncAgent.create(
+    if agent is None:
+        agent = await sdk_client.create_agent(
             model=ModelSelection(id=model_id),
             api_key=api_key,
             local=LocalAgentOptions(cwd=str(cwd)),
             name="hermes-session",
         )
         send_text = render_initial_prompt(messages)
-        log.info("create agent_id=%s model=%s", agent.agent_id, model_id)
+        log.info("create agent_id=%s model=%s key=%s", agent.agent_id, model_id, key[:12])
 
     state = StreamState(
         completion_id=new_completion_id(),
         model=model_id,
         created=int(time.time()),
+        include_usage=include_usage,
     )
 
     run = await agent.send(send_text)
+
+    async def _persist_if_clean() -> None:
+        # Only persist on a clean turn-ended; otherwise the next request
+        # would resume into a broken/empty agent.
+        if state.turn_ended_cleanly:
+            await asyncio.to_thread(sessions.put, key, agent.agent_id, model=model_id)
+        try:
+            await agent.close()
+        except Exception:
+            log.exception("agent.close failed")
 
     if stream:
         async def gen():
@@ -123,12 +242,20 @@ async def chat_completions(req: Request) -> Any:
                 async for chunk in cursor_stream_to_sse(run, state):
                     yield chunk
             finally:
-                # Persist agent_id for the next turn even if the client
-                # disconnects mid-stream — the run still produced state.
-                sessions.put(key, agent.agent_id, model=model_id)
+                await _persist_if_clean()
 
-        return StreamingResponse(gen(), media_type="text/event-stream")
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
 
-    payload = await cursor_run_to_blocking(run, state)
-    sessions.put(key, agent.agent_id, model=model_id)
+    try:
+        payload = await cursor_run_to_blocking(run, state)
+    finally:
+        await _persist_if_clean()
     return JSONResponse(payload)
