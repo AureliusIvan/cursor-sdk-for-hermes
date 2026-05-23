@@ -36,8 +36,12 @@ cursor_composer = ProviderProfile(
     ),
     # Aux model is what Hermes uses for cheap auxiliary tasks (summarization,
     # memory flushes, vision). Composer is a coding-tuned model at coding-tier
-    # pricing — wrong fit for aux. Leave blank so Hermes falls back to whatever
-    # the user has configured globally (typically a small fast non-Cursor model).
+    # pricing — wrong fit for aux. Empty string is the correct sentinel here:
+    # Hermes' agent/auxiliary_client.py:_get_aux_model_for_provider does a
+    # truthy check ``if _p and _p.default_aux_model:`` and falls through to its
+    # _API_KEY_PROVIDER_AUX_MODELS_FALLBACK dict (no "cursor" entry → empty)
+    # when this is falsy. That means Hermes will use *its* configured global
+    # aux model (or skip aux features) rather than billing them to Composer.
     default_aux_model="",
     # Composer manages its own sampling — omit temperature entirely rather
     # than letting Hermes pass a default. (None on this field means "use

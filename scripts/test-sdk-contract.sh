@@ -52,7 +52,7 @@ import sys
 import traceback
 
 import cursor_sdk
-from cursor_sdk import AsyncAgent, AsyncClient, SendOptions, ModelSelection
+from cursor_sdk import AsyncAgent, AsyncClient, LocalAgentOptions, SendOptions, ModelSelection
 
 PASS = 0
 FAIL = 0
@@ -89,11 +89,21 @@ async def check_a_create_requires_client() -> None:
 async def check_b_stream_emits_assistant() -> AsyncClient:
     """Returns the live client so check_d can re-use it for resume."""
     label = "b. run.stream() emits an 'assistant' event"
-    client = AsyncClient(api_key=os.environ["CURSOR_API_KEY"])
-    await client.launch_bridge(workspace="/tmp")
+    # launch_bridge is a classmethod that spawns the bridge subprocess and
+    # returns a connected AsyncClient. The bare AsyncClient() constructor is
+    # for cloud-only mode and takes auth_token=, NOT api_key=.
+    client = await AsyncClient.launch_bridge(workspace="/tmp")
     try:
-        agent = await client.create_agent(model="composer-2.5")
-        run = await agent.send("say ok", options=SendOptions(model=ModelSelection(id="composer-2.5")))
+        agent = await client.create_agent(
+            model=ModelSelection(id="composer-2.5"),
+            api_key=os.environ["CURSOR_API_KEY"],
+            local=LocalAgentOptions(cwd="/tmp"),
+            name="contract-probe-b",
+        )
+        run = await agent.send(
+            "say ok",
+            SendOptions(model=ModelSelection(id="composer-2.5")),
+        )
         observed: list[str] = []
         async for event in run.stream():
             t = getattr(event, "type", None)
@@ -104,8 +114,8 @@ async def check_b_stream_emits_assistant() -> AsyncClient:
             ok(label)
         else:
             bad(label, f"no 'assistant' in {observed}")
-        # Stash agent id for check_d via attribute on client.
-        client._contract_agent_id = getattr(agent, "id", None)  # type: ignore[attr-defined]
+        # Stash agent id for check_d on the client object.
+        client._contract_agent_id = getattr(agent, "agent_id", None)  # type: ignore[attr-defined]
         return client
     except Exception:
         traceback.print_exc()
@@ -116,11 +126,18 @@ async def check_b_stream_emits_assistant() -> AsyncClient:
 async def check_c_wait_after_stream_kills_bridge() -> None:
     label = "c. run.wait() after stream consumption raises (bridge dies)"
     # Use a SEPARATE throwaway client/agent so we don't poison check_d.
-    client = AsyncClient(api_key=os.environ["CURSOR_API_KEY"])
-    await client.launch_bridge(workspace="/tmp")
+    client = await AsyncClient.launch_bridge(workspace="/tmp")
     try:
-        agent = await client.create_agent(model="composer-2.5")
-        run = await agent.send("hi", options=SendOptions(model=ModelSelection(id="composer-2.5")))
+        agent = await client.create_agent(
+            model=ModelSelection(id="composer-2.5"),
+            api_key=os.environ["CURSOR_API_KEY"],
+            local=LocalAgentOptions(cwd="/tmp"),
+            name="contract-probe-c",
+        )
+        run = await agent.send(
+            "hi",
+            SendOptions(model=ModelSelection(id="composer-2.5")),
+        )
         async for _ in run.stream():
             pass
         try:
@@ -131,7 +148,11 @@ async def check_c_wait_after_stream_kills_bridge() -> None:
         bad(label, "run.wait() returned cleanly — workaround in bridge.py can be dropped!")
     finally:
         try:
-            await client.close()
+            await client.shutdown()
+        except Exception:
+            pass
+        try:
+            await client.aclose()
         except Exception:
             pass
 
@@ -145,7 +166,8 @@ async def check_d_resume_needs_explicit_model(client: AsyncClient) -> None:
     try:
         agent = await client.resume_agent(agent_id)
         try:
-            # Intentionally NO options=SendOptions(model=...)
+            # Intentionally NO SendOptions(model=...) — this is the bug
+            # we work around in app.py. cursor_sdk should reject the send().
             run = await agent.send("hi")
             async for _ in run.stream():
                 pass
@@ -181,7 +203,11 @@ async def main() -> int:
         await check_d_resume_needs_explicit_model(client)
     finally:
         try:
-            await client.close()
+            await client.shutdown()
+        except Exception:
+            pass
+        try:
+            await client.aclose()
         except Exception:
             pass
 

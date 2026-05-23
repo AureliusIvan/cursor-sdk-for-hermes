@@ -407,14 +407,16 @@ async def cursor_stream_to_sse(
         # Surface a brief error annotation so the user sees *something*.
         yield sse_chunk(state, delta={"content": f"\n\n_[stream error: {type(exc).__name__}]_"})
 
-    # NOTE: we used to call ``await run.wait()`` here to populate
-    # state.usage from RunResult, but the cursor-sdk bridge subprocess
-    # closes the gRPC stream as soon as run.stream() is fully consumed,
-    # so wait() then errors out (NetworkError) and — worse — leaves the
-    # bridge in a state where subsequent requests fail with
-    # "All connection attempts failed". Until cursor-sdk exposes a way
-    # to recover usage post-stream that does NOT re-open the stream,
-    # we estimate usage locally. See history at /home/ivan/tools/hermes-plugins.
+    # We don't call ``await run.wait()`` here.
+    #
+    # Original reason: doing so killed the bridge subprocess (NetworkError
+    # on wait(), then "All connection attempts failed" on every subsequent
+    # request). The contract test (scripts/test-sdk-contract.sh check `c`)
+    # now shows that's no longer reproducible on a freshly-launched bridge —
+    # wait() returns cleanly. But there's still no value in calling it:
+    # RunResult carries only {status, duration_ms, result, git, created_at}
+    # with no token counts. The tiktoken estimate below is strictly better.
+    # Revisit only if cursor-sdk adds token counts to RunResult.
 
     # Populate usage via local estimation.
     if state.include_usage and state.turn_ended_cleanly:
@@ -491,7 +493,7 @@ async def cursor_run_to_blocking(
         text_parts.append(f"\n\n[stream error: {type(exc).__name__}]")
 
     # See the matching comment in cursor_stream_to_sse for why we don't
-    # call run.wait() here — it kills the bridge subprocess. Estimate locally.
+    # call run.wait() here. Use the local tiktoken estimate instead.
     if state.turn_ended_cleanly:
         state.usage = _estimate_usage(state.input_text, state.output_text)
 

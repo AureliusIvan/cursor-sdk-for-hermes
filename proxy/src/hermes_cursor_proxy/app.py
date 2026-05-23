@@ -419,6 +419,7 @@ async def chat_completions(req: Request) -> Any:
     cached_agent_id = await asyncio.to_thread(sessions.get, key)
 
     agent = None
+    send_text: str = ""  # populated in either resume or create branch below
     _resumed = False
     if cached_agent_id:
         if workspace_header:
@@ -438,12 +439,28 @@ async def chat_completions(req: Request) -> Any:
             agent = None
 
     if agent is None:
-        agent = await sdk_client.create_agent(
-            model=model_selection,
-            api_key=api_key,
-            local=LocalAgentOptions(cwd=str(request_cwd)),
-            name="hermes-session",
-        )
+        # Bridge can also die between requests (idle gRPC connection
+        # truncated). Wrap create_agent in the same relaunch-and-retry as
+        # send: on NetworkError, ensure the bridge is alive and try once more.
+        async def _create_fresh() -> Any:
+            return await sdk_client.create_agent(
+                model=model_selection,
+                api_key=api_key,
+                local=LocalAgentOptions(cwd=str(request_cwd)),
+                name="hermes-session",
+            )
+        try:
+            agent = await _create_fresh()
+        except cursor_errors.NetworkError as exc:
+            log.warning("create_agent NetworkError (%s) — relaunching bridge", str(exc)[:80])
+            fresh_client = await _ensure_bridge_alive(app)
+            sdk_client = fresh_client
+            agent = await sdk_client.create_agent(
+                model=model_selection,
+                api_key=api_key,
+                local=LocalAgentOptions(cwd=str(request_cwd)),
+                name="hermes-session",
+            )
         send_text = render_initial_prompt(messages)
         log.info("create agent_id=%s model=%s cwd=%s key=%s", agent.agent_id, model_id, request_cwd, key[:12])
         _resumed = False
