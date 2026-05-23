@@ -355,13 +355,14 @@ async def cursor_stream_to_sse(
         # Surface a brief error annotation so the user sees *something*.
         yield sse_chunk(state, delta={"content": f"\n\n_[stream error: {type(exc).__name__}]_"})
 
-    # Populate usage from RunResult after a clean turn (no extra token cost).
-    if state.turn_ended_cleanly:
-        try:
-            run_result = await run.wait()
-            state.usage = _map_run_result_usage(run_result)
-        except Exception:
-            log.exception("run.wait() failed; usage will be omitted")
+    # NOTE: we used to call ``await run.wait()`` here to populate
+    # state.usage from RunResult, but the cursor-sdk bridge subprocess
+    # closes the gRPC stream as soon as run.stream() is fully consumed,
+    # so wait() then errors out (NetworkError) and — worse — leaves the
+    # bridge in a state where subsequent requests fail with
+    # "All connection attempts failed". Until cursor-sdk exposes a way
+    # to recover usage post-stream that does NOT re-open the stream,
+    # we omit usage. See history at /home/ivan/tools/hermes-plugins.
 
     # Empty-response guard: if cursor renamed events, we may have streamed
     # zero text but still seen turn-ended. Flag that as an error so Hermes
@@ -433,13 +434,8 @@ async def cursor_run_to_blocking(
         state.finish_reason = "error"
         text_parts.append(f"\n\n[stream error: {type(exc).__name__}]")
 
-    # Populate usage from RunResult after a clean turn.
-    if state.turn_ended_cleanly:
-        try:
-            run_result = await run.wait()
-            state.usage = _map_run_result_usage(run_result)
-        except Exception:
-            log.exception("run.wait() failed; usage will be omitted")
+    # See the matching comment in cursor_stream_to_sse for why we don't
+    # call run.wait() here — it kills the bridge subprocess. Usage omitted.
 
     if not state.saw_any_text and state.finish_reason == "stop" and not cancelled:
         state.finish_reason = "error"

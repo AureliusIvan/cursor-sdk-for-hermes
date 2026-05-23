@@ -34,7 +34,11 @@ cursor_composer = ProviderProfile(
         "composer-2.5",
         "composer-fast",
     ),
-    default_aux_model="composer-fast",
+    # Aux model is what Hermes uses for cheap auxiliary tasks (summarization,
+    # memory flushes, vision). Composer is a coding-tuned model at coding-tier
+    # pricing — wrong fit for aux. Leave blank so Hermes falls back to whatever
+    # the user has configured globally (typically a small fast non-Cursor model).
+    default_aux_model="",
     # Composer manages its own sampling — omit temperature entirely rather
     # than letting Hermes pass a default. (None on this field means "use
     # caller default"; OMIT_TEMPERATURE actually suppresses.)

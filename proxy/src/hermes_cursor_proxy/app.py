@@ -25,7 +25,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from cursor_sdk import AsyncClient, LocalAgentOptions, ModelParameterValue, ModelSelection
+from cursor_sdk import AsyncClient, LocalAgentOptions, ModelParameterValue, ModelSelection, SendOptions
 from cursor_sdk import errors as cursor_errors
 
 from . import sessions
@@ -370,7 +370,11 @@ async def chat_completions(req: Request) -> Any:
         include_usage=include_usage,
     )
 
-    run = await agent.send(send_text)
+    # Re-attach the model on every send: resumed local agents lose their
+    # original ModelSelection and the SDK errors out with "Local SDK agents
+    # require an explicit model" otherwise. Harmless on cold-start (agent
+    # was created with the same model already).
+    run = await agent.send(send_text, SendOptions(model=ModelSelection(id=model_id)))
 
     async def _persist_if_clean() -> None:
         # Only persist on a clean turn-ended; otherwise the next request
