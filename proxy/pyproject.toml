@@ -4,9 +4,15 @@ version = "0.1.0"
 description = "OpenAI-compatible proxy that drives cursor-sdk for Hermes"
 requires-python = ">=3.10"
 dependencies = [
-  "cursor-sdk>=0.1.0",
+  # Pinned exact: cursor-sdk's pre-1.0 API still moves. Run
+  # scripts/test-sdk-contract.sh after bumping this.
+  "cursor-sdk==0.1.5",
   "fastapi>=0.110",
   "uvicorn[standard]>=0.27",
+  # Used by the bridge for token-count estimation when the SDK doesn't
+  # surface usage; bridge falls back gracefully if it's missing, but we
+  # want it present in normal installs.
+  "tiktoken>=0.6.0",
 ]
 
 [project.scripts]
