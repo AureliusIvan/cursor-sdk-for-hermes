@@ -76,6 +76,32 @@ def latest_user_text(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+def render_resume_text(messages: list[dict[str, Any]]) -> str:
+    """Render the text to send on a resume turn.
+
+    If the request contains system messages, prepend them as a
+    ``<SYSTEM>...</SYSTEM>`` block so mid-session system-prompt updates are
+    not silently dropped. If there are no system messages, returns only the
+    latest user text (identical to ``latest_user_text``).
+    """
+    system_parts: list[str] = []
+    for m in messages:
+        if (m.get("role") or "").lower() == "system":
+            content = _flatten_content(m.get("content"))
+            if content:
+                system_parts.append(content)
+
+    user_text = latest_user_text(messages)
+
+    if not system_parts:
+        return user_text
+
+    system_block = "<SYSTEM>\n" + "\n\n".join(system_parts) + "\n</SYSTEM>"
+    if user_text:
+        return system_block + "\n\n" + user_text
+    return system_block
+
+
 def _flatten_content(content: Any) -> str:
     """OpenAI content: string OR list of {type:"text"|...}. Normalize to str."""
     if content is None:

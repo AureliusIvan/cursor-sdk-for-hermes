@@ -25,7 +25,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from cursor_sdk import AsyncClient, LocalAgentOptions, ModelSelection
+from cursor_sdk import AsyncClient, LocalAgentOptions, ModelParameterValue, ModelSelection
 from cursor_sdk import errors as cursor_errors
 
 from . import sessions
@@ -36,6 +36,7 @@ from .bridge import (
     latest_user_text,
     new_completion_id,
     render_initial_prompt,
+    render_resume_text,
 )
 
 log = logging.getLogger("hermes-cursor-proxy.app")
@@ -331,7 +332,7 @@ async def chat_completions(req: Request) -> Any:
             )
         try:
             agent = await sdk_client.resume_agent(cached_agent_id)
-            send_text = latest_user_text(messages) or render_initial_prompt(messages)
+            send_text = render_resume_text(messages) or render_initial_prompt(messages)
             log.info("resume agent_id=%s key=%s", cached_agent_id, key[:12])
         except Exception as exc:
             log.warning("resume failed (%s); falling back to create", type(exc).__name__)
@@ -339,8 +340,22 @@ async def chat_completions(req: Request) -> Any:
             agent = None
 
     if agent is None:
+        _VALID_REASONING_EFFORTS = {"low", "medium", "high"}
+        reasoning_effort = body.get("reasoning_effort")
+        model_params: list[ModelParameterValue] | None = None
+        if reasoning_effort is not None:
+            if reasoning_effort in _VALID_REASONING_EFFORTS:
+                model_params = [ModelParameterValue(id="thinking", value=reasoning_effort)]
+                log.info("reasoning_effort=%s → ModelParameterValue(thinking)", reasoning_effort)
+            else:
+                log.info("unknown reasoning_effort=%r — ignoring", reasoning_effort)
+        model_selection = (
+            ModelSelection(id=model_id, params=model_params)
+            if model_params is not None
+            else ModelSelection(id=model_id)
+        )
         agent = await sdk_client.create_agent(
-            model=ModelSelection(id=model_id),
+            model=model_selection,
             api_key=api_key,
             local=LocalAgentOptions(cwd=str(request_cwd)),
             name="hermes-session",
