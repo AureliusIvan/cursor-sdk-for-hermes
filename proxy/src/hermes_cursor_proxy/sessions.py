@@ -78,6 +78,12 @@ def _conn() -> sqlite3.Connection:
             "  updated_at INTEGER NOT NULL"
             ")"
         )
+        # Idempotent column upgrade for system_hash. ALTER TABLE ADD COLUMN
+        # on sqlite either succeeds or raises OperationalError; both are fine.
+        try:
+            conn.execute("ALTER TABLE sessions ADD COLUMN system_hash TEXT")
+        except sqlite3.OperationalError:
+            pass  # already exists
         try:
             os.chmod(db, 0o600)
         except OSError:
@@ -133,15 +139,36 @@ def get(key: str) -> str | None:
     return row[0] if row else None
 
 
-def put(key: str, agent_id: str, model: str | None = None) -> None:
+def get_system_hash(key: str) -> str | None:
+    """Return the system_hash recorded at this conversation's cold-start, or None."""
+    if _disabled():
+        return None
+    conn = _conn()
+    with _LOCK:
+        row = conn.execute(
+            "SELECT system_hash FROM sessions WHERE key = ?", (key,)
+        ).fetchone()
+    return row[0] if row and row[0] else None
+
+
+def put(key: str, agent_id: str, model: str | None = None,
+        system_hash: str | None = None) -> None:
     if _disabled():
         return
     conn = _conn()
     with _LOCK:
+        # Preserve any existing system_hash on update (only the cold-start
+        # turn should write it). Use COALESCE so a None on update doesn't
+        # wipe the stored value.
         conn.execute(
-            "INSERT OR REPLACE INTO sessions(key, agent_id, model, updated_at) "
-            "VALUES (?, ?, ?, ?)",
-            (key, agent_id, model, int(time.time())),
+            "INSERT INTO sessions(key, agent_id, model, system_hash, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET "
+            "  agent_id = excluded.agent_id, "
+            "  model = excluded.model, "
+            "  system_hash = COALESCE(excluded.system_hash, sessions.system_hash), "
+            "  updated_at = excluded.updated_at",
+            (key, agent_id, model, system_hash, int(time.time())),
         )
 
 

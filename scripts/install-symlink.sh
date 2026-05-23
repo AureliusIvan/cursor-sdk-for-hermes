@@ -32,9 +32,19 @@ if [[ ! -f "$ENV_FILE" ]]; then
     if [[ -d "$HOME/Project" ]]; then
         DEFAULT_CWD="$HOME/Project"
     else
-        DEFAULT_CWD="$HOME/tmp/cursor-workspace"
-        ( umask 077 && mkdir -p "$DEFAULT_CWD" )
-        chmod 700 "$DEFAULT_CWD"
+        # ~/tmp is a symlink to /tmp on some setups. Creating
+        # ~/tmp/cursor-workspace then "chmod 700" only locks down the leaf,
+        # not the world-writable /tmp parent. Refuse and fall back to a
+        # location guaranteed to be inside $HOME proper.
+        if [[ -L "$HOME/tmp" ]]; then
+            echo "  ⚠ ~/tmp is a symlink — using $HOME/.local/share/cursor-workspace instead" >&2
+            DEFAULT_CWD="$HOME/.local/share/cursor-workspace"
+        else
+            DEFAULT_CWD="$HOME/tmp/cursor-workspace"
+        fi
+        # install(1) creates the dir with the requested mode atomically and
+        # respects -d for directories; safer than mkdir+chmod.
+        install -d -m 700 "$DEFAULT_CWD"
     fi
     ( umask 077 && cat > "$ENV_FILE" <<EOF
 # Hermes ↔ Cursor proxy environment.

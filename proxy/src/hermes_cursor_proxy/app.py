@@ -38,6 +38,7 @@ from .bridge import (
     new_completion_id,
     render_initial_prompt,
     render_resume_text,
+    system_content_hash,
 )
 
 log = logging.getLogger("hermes-cursor-proxy.app")
@@ -134,6 +135,47 @@ def _validate_workspace_header(raw_header: str, allowlist: list[Path]) -> Path:
     )
 
 
+# Keepalive cadence for the background ping task. The bridge subprocess
+# closes idle gRPC HTTP/2 streams under some unknown transport timeout
+# (manifests as "RemoteProtocolError: peer closed connection" on the next
+# real call). A cheap ~10s ping keeps the connection warm. Disable by
+# setting HERMES_CURSOR_PROXY_KEEPALIVE_S=0.
+_KEEPALIVE_PING_S = float(os.environ.get("HERMES_CURSOR_PROXY_KEEPALIVE_S", "10"))
+
+
+async def _bridge_keepalive_loop(app_: FastAPI) -> None:
+    """Background task: ping() the bridge every _KEEPALIVE_PING_S seconds.
+
+    On ping failure, ``_ensure_bridge_alive`` is invoked to relaunch. This
+    means a dead bridge is detected and replaced even when no user request
+    is in flight, so the next request lands on a healthy bridge.
+    """
+    if _KEEPALIVE_PING_S <= 0:
+        log.info("bridge keepalive disabled (HERMES_CURSOR_PROXY_KEEPALIVE_S=0)")
+        return
+    while True:
+        try:
+            await asyncio.sleep(_KEEPALIVE_PING_S)
+            client = getattr(app_.state, "sdk_client", None)
+            if client is None:
+                continue
+            try:
+                await asyncio.wait_for(client.ping(), timeout=2.0)
+            except (Exception, asyncio.TimeoutError) as exc:
+                log.warning(
+                    "keepalive ping failed (%s) — relaunching bridge",
+                    type(exc).__name__,
+                )
+                try:
+                    await _ensure_bridge_alive(app_)
+                except Exception:
+                    log.exception("keepalive-driven bridge relaunch failed")
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            log.exception("keepalive loop iteration crashed; continuing")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     cwd = _resolve_cwd()
@@ -144,10 +186,17 @@ async def lifespan(app: FastAPI):
     app.state.sdk_client = client
     app.state.cwd = cwd
     app.state.workspace_allowlist = allowlist
+    keepalive_task = asyncio.create_task(_bridge_keepalive_loop(app))
+    app.state.keepalive_task = keepalive_task
     try:
         yield
     finally:
         log.info("shutting down cursor-sdk bridge")
+        keepalive_task.cancel()
+        try:
+            await keepalive_task
+        except (asyncio.CancelledError, Exception):
+            pass
         try:
             await client.shutdown()
         except Exception:
@@ -230,9 +279,12 @@ async def _ensure_bridge_alive(app_: FastAPI) -> AsyncClient:
     async with _bridge_relaunch_lock:
         client: AsyncClient = app_.state.sdk_client
         try:
-            await client.ping()
+            # A half-dead bridge can hang for many seconds on TCP timeout. Bound
+            # ping() so we don't serialize every in-flight request behind one
+            # slow probe. 2s is well above the local-loopback healthy round-trip.
+            await asyncio.wait_for(client.ping(), timeout=2.0)
             return client
-        except Exception:
+        except (Exception, asyncio.TimeoutError):
             pass  # bridge is dead — fall through to relaunch
 
         workspace = str(app_.state.cwd)
@@ -418,6 +470,21 @@ async def chat_completions(req: Request) -> Any:
     key = sessions.conv_key(messages)
     cached_agent_id = await asyncio.to_thread(sessions.get, key)
 
+    # Detect mid-session system-prompt drift. We compute the current request's
+    # system hash, compare to the one stored at cold-start, and propagate a
+    # response header so the caller knows their system mutations were ignored.
+    current_system_hash = system_content_hash(messages)
+    system_mutated = False
+    if cached_agent_id:
+        stored_hash = await asyncio.to_thread(sessions.get_system_hash, key)
+        if stored_hash and current_system_hash and stored_hash != current_system_hash:
+            system_mutated = True
+            log.info(
+                "system prompt changed since cold-start (stored=%s current=%s); "
+                "Composer keeps its first-turn system context",
+                stored_hash[:12], current_system_hash[:12],
+            )
+
     agent = None
     send_text: str = ""  # populated in either resume or create branch below
     _resumed = False
@@ -430,9 +497,20 @@ async def chat_completions(req: Request) -> Any:
             )
         try:
             agent = await sdk_client.resume_agent(cached_agent_id)
-            send_text = render_resume_text(messages) or render_initial_prompt(messages)
+            send_text = render_resume_text(messages)
+            if not send_text:
+                # No user message in a resume turn would mean re-rendering the
+                # whole transcript (incl. system block) into a running Composer
+                # agent — Composer would re-process it as a new opener, wasting
+                # cost and confusing context. Reject loudly instead.
+                raise HTTPException(
+                    400,
+                    "resume turn has no user message; cannot proceed without one",
+                )
             log.info("resume agent_id=%s key=%s", cached_agent_id, key[:12])
             _resumed = True
+        except HTTPException:
+            raise
         except Exception as exc:
             log.warning("resume failed (%s); falling back to create", type(exc).__name__)
             await asyncio.to_thread(sessions.forget, key)
@@ -570,11 +648,34 @@ async def chat_completions(req: Request) -> Any:
         # Only persist on a clean turn-ended; otherwise the next request
         # would resume into a broken/empty agent.
         if state.turn_ended_cleanly:
-            await asyncio.to_thread(sessions.put, key, agent.agent_id, model=model_id)
+            # Pass system_hash only when this is the cold-start turn (no
+            # cached agent at request entry). For resume turns we pass None
+            # so the COALESCE in sessions.put preserves the original hash —
+            # we want to detect drift from cold-start, not from prior turn.
+            sys_hash_to_store = current_system_hash if not _resumed else None
+            await asyncio.to_thread(
+                sessions.put, key, agent.agent_id, model_id, sys_hash_to_store,
+            )
+        elif state.stream_died and cached_agent_id is not None:
+            # Bridge died mid-stream. The agent we just used (resumed or
+            # freshly-created) is now untrustworthy. Forget the cached
+            # mapping so the next turn cold-starts cleanly instead of
+            # hitting the poison-guard on resume.
+            log.warning("stream died mid-flight — forgetting cached agent_id=%s",
+                        cached_agent_id)
+            await asyncio.to_thread(sessions.forget, key)
         try:
             await agent.close()
         except Exception:
             log.exception("agent.close failed")
+
+    # Build response headers; surface system-prompt drift if detected.
+    resp_headers: dict[str, str] = {}
+    if system_mutated:
+        # Tells the caller (Hermes) that its system message changed since
+        # this conversation began and is being ignored. The header is
+        # advisory — no protocol action expected.
+        resp_headers["X-Hermes-System-Mutated"] = "ignored"
 
     if stream:
         async def gen():
@@ -584,18 +685,20 @@ async def chat_completions(req: Request) -> Any:
             finally:
                 await _persist_if_clean()
 
+        stream_headers = {
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+            **resp_headers,
+        }
         return StreamingResponse(
             gen(),
             media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-                "Connection": "keep-alive",
-            },
+            headers=stream_headers,
         )
 
     try:
         payload = await cursor_run_to_blocking(run, state, req=req)
     finally:
         await _persist_if_clean()
-    return JSONResponse(payload)
+    return JSONResponse(payload, headers=resp_headers)

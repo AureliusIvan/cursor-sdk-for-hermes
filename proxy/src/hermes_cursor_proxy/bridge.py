@@ -71,6 +71,35 @@ def render_initial_prompt(messages: list[dict[str, Any]]) -> str:
     return "\n\n".join(parts).strip()
 
 
+def system_content_hash(messages: list[dict[str, Any]]) -> str:
+    """SHA-256 of all system message content, ignoring volatile fragments.
+
+    Used to detect whether the system prompt has changed since this
+    conversation was first started — we drop system messages on resume turns
+    (Composer doesn't actually re-process them as instructions), so the host
+    deserves a heads-up when its system prompt is being ignored.
+
+    Strips ISO-style timestamps and "today is ..." preambles that Hermes
+    routinely re-injects each turn, so unchanged-in-spirit prompts don't
+    flap the hash.
+    """
+    import hashlib
+    import re
+    parts: list[str] = []
+    for m in messages:
+        if (m.get("role") or "").lower() != "system":
+            continue
+        text = _flatten_content(m.get("content"))
+        # Strip ISO 8601 timestamps and common "now"-ish preambles.
+        text = re.sub(r"\b20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?\b", "", text)
+        text = re.sub(r"\bToday('s| is) [A-Z][a-z]+ \d{1,2},? \d{4}\b", "", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if text:
+            parts.append(text)
+    payload = "\n\n".join(parts)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest() if payload else ""
+
+
 def latest_user_text(messages: list[dict[str, Any]]) -> str:
     """Return the text of the final user message (for resume turns)."""
     for m in reversed(messages):
@@ -134,6 +163,10 @@ class StreamState:
     # Accumulated text for local token estimation (fix #5).
     input_text: str = ""
     output_text: str = ""
+    # Set when the stream raises mid-flight (typically bridge subprocess died).
+    # app.py checks this in _persist_if_clean and calls sessions.forget(key)
+    # so the next request doesn't try to resume a dead agent_id.
+    stream_died: bool = False
 
 
 def new_completion_id() -> str:
@@ -301,7 +334,14 @@ async def _iter_with_keepalive(
         if req is not None:
             try:
                 if await req.is_disconnected():
+                    # Cancel AND await — otherwise Python logs "Task was
+                    # destroyed but it is pending" and the abandoned coroutine
+                    # holds SDK socket state until GC.
                     next_task.cancel()
+                    try:
+                        await asyncio.shield(next_task)
+                    except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                        pass
                     yield ("disconnect", None)
                     return
             except Exception:
@@ -404,6 +444,7 @@ async def cursor_stream_to_sse(
     except Exception as exc:
         log.exception("stream aborted: %s", type(exc).__name__)
         state.finish_reason = "error"
+        state.stream_died = True
         # Surface a brief error annotation so the user sees *something*.
         yield sse_chunk(state, delta={"content": f"\n\n_[stream error: {type(exc).__name__}]_"})
 
@@ -490,6 +531,7 @@ async def cursor_run_to_blocking(
     except Exception as exc:
         log.exception("blocking run aborted: %s", type(exc).__name__)
         state.finish_reason = "error"
+        state.stream_died = True
         text_parts.append(f"\n\n[stream error: {type(exc).__name__}]")
 
     # See the matching comment in cursor_stream_to_sse for why we don't
