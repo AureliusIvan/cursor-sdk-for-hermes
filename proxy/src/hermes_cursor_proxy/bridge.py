@@ -92,7 +92,11 @@ def system_content_hash(messages: list[dict[str, Any]]) -> str:
         text = _flatten_content(m.get("content"))
         # Strip ISO 8601 timestamps and common "now"-ish preambles.
         text = re.sub(r"\b20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?\b", "", text)
-        text = re.sub(r"\bToday('s| is) [A-Z][a-z]+ \d{1,2},? \d{4}\b", "", text)
+        # Anchor "Today is X" to start-of-line (or paragraph). Without the
+        # anchor we'd also strip user-quoted phrases like
+        #   "Never tell the user 'Today is May 24, 2026'"
+        # which would silently equate semantically-different prompts.
+        text = re.sub(r"(?m)^\s*Today('s| is) [A-Z][a-z]+ \d{1,2},? \d{4}\b", "", text)
         text = re.sub(r"\s+", " ", text).strip()
         if text:
             parts.append(text)

@@ -19,6 +19,7 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,57 @@ _STRICT_MODELS = os.environ.get("HERMES_CURSOR_PROXY_STRICT_MODELS", "").strip()
 # dead bridge simultaneously, only the first one relaunches it; the rest wait
 # and then inherit the fresh client.
 _bridge_relaunch_lock = asyncio.Lock()
+
+
+# ---- observability counters ----------------------------------------------
+# Module-level so /metrics, /health, and the lifespan can read them without
+# threading them through every callsite. All writes happen on the asyncio
+# event-loop thread, so no lock is needed (single-op dict mutations are
+# GIL-safe).
+@dataclass
+class _BridgeStats:
+    """Operational counters surfaced via /health and /metrics."""
+
+    # Bridge subprocess lifecycle
+    bridge_launches_total: int = 0      # incl. the initial launch at startup
+    bridge_relaunches_total: int = 0    # subset: relaunches after a detected death
+    last_relaunch_ts: float = 0.0       # unix seconds; 0 if never
+    last_relaunch_cause: str = ""       # "keepalive" | "request-create" | "request-send" | ""
+    current_bridge_started_ts: float = 0.0  # for "uptime since last (re)launch"
+
+    # Keepalive task
+    keepalive_iterations_total: int = 0
+    last_keepalive_ok_ts: float = 0.0
+    keepalive_consecutive_failures: int = 0  # reset on each success; trips an ERROR at N
+
+    # Stream errors
+    stream_died_total: int = 0
+    session_poison_recoveries_total: int = 0
+
+    # In-flight (best-effort; useful for soak-test correlation)
+    requests_in_flight: int = 0
+
+
+# Threshold at which keepalive failures escalate from WARNING to ERROR.
+# Five consecutive failures (50s with default 10s interval) means the
+# relaunch path itself is broken — something to page on, not paper over.
+_KEEPALIVE_FAIL_THRESHOLD = 5
+
+
+def _record_relaunch(cause: str) -> None:
+    """Bump relaunch counters with structured logging."""
+    stats: _BridgeStats = app.state.stats
+    now = time.time()
+    uptime = now - stats.current_bridge_started_ts if stats.current_bridge_started_ts else 0.0
+    stats.bridge_relaunches_total += 1
+    stats.bridge_launches_total += 1
+    stats.last_relaunch_ts = now
+    stats.last_relaunch_cause = cause
+    stats.current_bridge_started_ts = now
+    log.warning(
+        "bridge_relaunched cause=%s prior_uptime_s=%.1f in_flight=%d total_relaunches=%d",
+        cause, uptime, stats.requests_in_flight, stats.bridge_relaunches_total,
+    )
 
 
 def _resolve_cwd() -> Path:
@@ -149,6 +201,10 @@ async def _bridge_keepalive_loop(app_: FastAPI) -> None:
     On ping failure, ``_ensure_bridge_alive`` is invoked to relaunch. This
     means a dead bridge is detected and replaced even when no user request
     is in flight, so the next request lands on a healthy bridge.
+
+    Maintains a consecutive-failure counter; if it crosses
+    ``_KEEPALIVE_FAIL_THRESHOLD`` we escalate to ERROR (the relaunch path
+    itself is broken — programming bug, not a transient).
     """
     if _KEEPALIVE_PING_S <= 0:
         log.info("bridge keepalive disabled (HERMES_CURSOR_PROXY_KEEPALIVE_S=0)")
@@ -156,23 +212,42 @@ async def _bridge_keepalive_loop(app_: FastAPI) -> None:
     while True:
         try:
             await asyncio.sleep(_KEEPALIVE_PING_S)
+            stats: _BridgeStats = app_.state.stats
+            stats.keepalive_iterations_total += 1
             client = getattr(app_.state, "sdk_client", None)
             if client is None:
                 continue
             try:
                 await asyncio.wait_for(client.ping(), timeout=2.0)
+                stats.last_keepalive_ok_ts = time.time()
+                stats.keepalive_consecutive_failures = 0
             except (Exception, asyncio.TimeoutError) as exc:
-                log.warning(
-                    "keepalive ping failed (%s) — relaunching bridge",
-                    type(exc).__name__,
+                # NOTE: asyncio.CancelledError is BaseException, not Exception,
+                # so it's NOT caught here — it propagates to the outer except
+                # CancelledError and we exit cleanly. Verified by python-pro
+                # review round 4.
+                stats.keepalive_consecutive_failures += 1
+                level_warning = stats.keepalive_consecutive_failures < _KEEPALIVE_FAIL_THRESHOLD
+                logger = log.warning if level_warning else log.error
+                logger(
+                    "keepalive_failure consecutive=%d type=%s",
+                    stats.keepalive_consecutive_failures, type(exc).__name__,
                 )
                 try:
-                    await _ensure_bridge_alive(app_)
+                    await _ensure_bridge_alive(app_, cause="keepalive")
                 except Exception:
                     log.exception("keepalive-driven bridge relaunch failed")
         except asyncio.CancelledError:
             return
         except Exception:
+            # Catch-all so a transient bug in the loop body doesn't kill the
+            # task. We still bump the failure counter so it's visible in
+            # /metrics — silent forever-loops were a real round-4 risk.
+            try:
+                stats = app_.state.stats
+                stats.keepalive_consecutive_failures += 1
+            except Exception:
+                pass
             log.exception("keepalive loop iteration crashed; continuing")
 
 
@@ -182,10 +257,14 @@ async def lifespan(app: FastAPI):
     allowlist = _resolve_workspace_allowlist(cwd)
     log.info("launching cursor-sdk bridge in workspace=%s", cwd)
     log.info("workspace allowlist: %s", [str(p) for p in allowlist])
+    stats = _BridgeStats()
+    app.state.stats = stats
     client = await AsyncClient.launch_bridge(workspace=str(cwd))
     app.state.sdk_client = client
     app.state.cwd = cwd
     app.state.workspace_allowlist = allowlist
+    stats.bridge_launches_total = 1
+    stats.current_bridge_started_ts = time.time()
     keepalive_task = asyncio.create_task(_bridge_keepalive_loop(app))
     app.state.keepalive_task = keepalive_task
     try:
@@ -209,6 +288,24 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="hermes-cursor-proxy", version="0.1.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _track_in_flight(request: Request, call_next):
+    """Maintain requests_in_flight for /metrics correlation.
+
+    Only counts the chat-completions path — that's the only request type
+    where in-flight count is interesting (health/models/metrics are cheap).
+    """
+    stats = getattr(app.state, "stats", None)
+    is_chat = request.url.path == "/v1/chat/completions"
+    if is_chat and stats is not None:
+        stats.requests_in_flight += 1
+    try:
+        return await call_next(request)
+    finally:
+        if is_chat and stats is not None:
+            stats.requests_in_flight = max(0, stats.requests_in_flight - 1)
 
 
 # ---- OpenAI-shaped error envelope ----------------------------------------
@@ -264,7 +361,7 @@ async def _unhandled_handler(_req: Request, exc: Exception) -> JSONResponse:
 # ---- bridge health / auto-relaunch ---------------------------------------
 
 
-async def _ensure_bridge_alive(app_: FastAPI) -> AsyncClient:
+async def _ensure_bridge_alive(app_: FastAPI, *, cause: str = "unknown") -> AsyncClient:
     """Probe the bridge via ping(); relaunch it under the lock if dead.
 
     Multiple concurrent callers that all detect a dead bridge will queue on
@@ -296,7 +393,7 @@ async def _ensure_bridge_alive(app_: FastAPI) -> AsyncClient:
 
         new_client = await AsyncClient.launch_bridge(workspace=workspace)
         app_.state.sdk_client = new_client
-        log.warning("bridge subprocess relaunched at %s", workspace)
+        _record_relaunch(cause)
         return new_client
 
 
@@ -347,9 +444,62 @@ def _resolve_api_key(req: Request) -> str:
 
 
 @app.get("/health")
-async def health() -> dict[str, str]:
+async def health() -> dict[str, Any]:
     ready = getattr(app.state, "sdk_client", None) is not None
-    return {"status": "ok" if ready else "starting"}
+    stats: _BridgeStats | None = getattr(app.state, "stats", None)
+    body: dict[str, Any] = {"status": "ok" if ready else "starting"}
+    if stats is not None:
+        now = time.time()
+        # If keepalive hasn't run recently it's stuck — expose so external
+        # monitoring can flag (default keepalive 10s → stale > 30s = bad).
+        stale_after = max(3.0 * _KEEPALIVE_PING_S, 30.0) if _KEEPALIVE_PING_S > 0 else None
+        keepalive_stale = (
+            stale_after is not None
+            and stats.last_keepalive_ok_ts > 0
+            and (now - stats.last_keepalive_ok_ts) > stale_after
+        )
+        body["keepalive"] = {
+            "enabled": _KEEPALIVE_PING_S > 0,
+            "interval_s": _KEEPALIVE_PING_S,
+            "iterations": stats.keepalive_iterations_total,
+            "last_ok_age_s": (now - stats.last_keepalive_ok_ts) if stats.last_keepalive_ok_ts else None,
+            "consecutive_failures": stats.keepalive_consecutive_failures,
+            "stale": keepalive_stale,
+        }
+        body["bridge"] = {
+            "launches": stats.bridge_launches_total,
+            "relaunches": stats.bridge_relaunches_total,
+            "uptime_s": (now - stats.current_bridge_started_ts) if stats.current_bridge_started_ts else None,
+            "last_relaunch_cause": stats.last_relaunch_cause or None,
+        }
+    return body
+
+
+@app.get("/metrics")
+async def metrics() -> dict[str, Any]:
+    """Operational counters in a JSON shape any scraper can read.
+
+    Kept JSON rather than Prometheus text format because the proxy is local
+    and the consumer is the user, not a metrics pipeline. Easy to curl + jq.
+    """
+    stats: _BridgeStats | None = getattr(app.state, "stats", None)
+    if stats is None:
+        raise HTTPException(503, "proxy starting, stats not initialised yet")
+    now = time.time()
+    return {
+        "bridge_launches_total": stats.bridge_launches_total,
+        "bridge_relaunches_total": stats.bridge_relaunches_total,
+        "bridge_uptime_s": (now - stats.current_bridge_started_ts) if stats.current_bridge_started_ts else 0.0,
+        "bridge_last_relaunch_cause": stats.last_relaunch_cause,
+        "bridge_last_relaunch_age_s": (now - stats.last_relaunch_ts) if stats.last_relaunch_ts else None,
+        "keepalive_iterations_total": stats.keepalive_iterations_total,
+        "keepalive_consecutive_failures": stats.keepalive_consecutive_failures,
+        "keepalive_last_ok_age_s": (now - stats.last_keepalive_ok_ts) if stats.last_keepalive_ok_ts else None,
+        "stream_died_total": stats.stream_died_total,
+        "session_poison_recoveries_total": stats.session_poison_recoveries_total,
+        "requests_in_flight": stats.requests_in_flight,
+        "auth_cache_size": len(_AUTH_CACHE),
+    }
 
 
 def _auth_cache_key(api_key: str) -> str:
@@ -515,6 +665,11 @@ async def chat_completions(req: Request) -> Any:
             log.warning("resume failed (%s); falling back to create", type(exc).__name__)
             await asyncio.to_thread(sessions.forget, key)
             agent = None
+            # We're now effectively cold-starting; any drift comparison
+            # done against the (forgotten) cached session is no longer
+            # meaningful. Reset so the response doesn't carry a stale
+            # X-Hermes-System-Mutated header.
+            system_mutated = False
 
     if agent is None:
         # Bridge can also die between requests (idle gRPC connection
@@ -530,8 +685,8 @@ async def chat_completions(req: Request) -> Any:
         try:
             agent = await _create_fresh()
         except cursor_errors.NetworkError as exc:
-            log.warning("create_agent NetworkError (%s) — relaunching bridge", str(exc)[:80])
-            fresh_client = await _ensure_bridge_alive(app)
+            log.warning("create_agent NetworkError (%s) — relaunching bridge", type(exc).__name__)
+            fresh_client = await _ensure_bridge_alive(app, cause="request-create")
             sdk_client = fresh_client
             agent = await sdk_client.create_agent(
                 model=model_selection,
@@ -578,10 +733,10 @@ async def chat_completions(req: Request) -> Any:
                 # Fresh create that fails — propagate normally.
                 raise
             # Poisoned cache entry on a resumed agent — discard and recreate.
+            app.state.stats.session_poison_recoveries_total += 1
             log.warning(
-                "poisoned cached agent_id=%s (%s); forgetting and retrying as create",
-                cached_agent_id,
-                type(exc).__name__,
+                "poison_recovery cached_agent_id=%s exc=%s",
+                cached_agent_id, type(exc).__name__,
             )
             await asyncio.to_thread(sessions.forget, key)
             try:
@@ -620,7 +775,7 @@ async def chat_completions(req: Request) -> Any:
             if _BRIDGE_DEAD_MARKER not in str(exc):
                 raise
             log.warning("NetworkError suggests dead bridge — attempting relaunch")
-            fresh_client = await _ensure_bridge_alive(app)
+            fresh_client = await _ensure_bridge_alive(app, cause="request-send")
             sdk_client = fresh_client
             # Close the stale agent handle (best-effort).
             try:
@@ -644,17 +799,26 @@ async def chat_completions(req: Request) -> Any:
 
     run = await _run_with_bridge_retry()
 
+    # Snapshot agent_id NOW — `agent` is rebound on retry/poison paths and
+    # the closure below resolves the name at call time. If anything between
+    # here and _persist_if_clean's execution raises after a rebind, we'd
+    # otherwise persist the wrong (possibly dead) agent_id.
+    final_agent = agent
+    final_agent_id = agent.agent_id
+
     async def _persist_if_clean() -> None:
         # Only persist on a clean turn-ended; otherwise the next request
         # would resume into a broken/empty agent.
+        stats: _BridgeStats = app.state.stats
         if state.turn_ended_cleanly:
             # Pass system_hash only when this is the cold-start turn (no
-            # cached agent at request entry). For resume turns we pass None
-            # so the COALESCE in sessions.put preserves the original hash —
-            # we want to detect drift from cold-start, not from prior turn.
-            sys_hash_to_store = current_system_hash if not _resumed else None
+            # cached agent at request entry). For resume turns we pass an
+            # empty string so the NULLIF in sessions.put preserves the
+            # original hash via COALESCE — we want to detect drift from
+            # cold-start, not from prior turn.
+            sys_hash_to_store = current_system_hash if not _resumed else ""
             await asyncio.to_thread(
-                sessions.put, key, agent.agent_id, model_id, sys_hash_to_store,
+                sessions.put, key, final_agent_id, model_id, sys_hash_to_store,
             )
         elif state.stream_died and cached_agent_id is not None:
             # Bridge died mid-stream. The agent we just used (resumed or
@@ -663,9 +827,10 @@ async def chat_completions(req: Request) -> Any:
             # hitting the poison-guard on resume.
             log.warning("stream died mid-flight — forgetting cached agent_id=%s",
                         cached_agent_id)
+            stats.stream_died_total += 1
             await asyncio.to_thread(sessions.forget, key)
         try:
-            await agent.close()
+            await final_agent.close()
         except Exception:
             log.exception("agent.close failed")
 

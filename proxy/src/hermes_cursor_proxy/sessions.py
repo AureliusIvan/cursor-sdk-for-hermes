@@ -158,15 +158,18 @@ def put(key: str, agent_id: str, model: str | None = None,
     conn = _conn()
     with _LOCK:
         # Preserve any existing system_hash on update (only the cold-start
-        # turn should write it). Use COALESCE so a None on update doesn't
-        # wipe the stored value.
+        # turn writes it). NULLIF inside COALESCE handles the case where
+        # the caller passes "" (system_content_hash returns "" for
+        # no-system-messages requests) — without NULLIF, "" would
+        # overwrite a real stored hash and permanently disable drift
+        # detection for the conversation.
         conn.execute(
             "INSERT INTO sessions(key, agent_id, model, system_hash, updated_at) "
-            "VALUES (?, ?, ?, ?, ?) "
+            "VALUES (?, ?, ?, NULLIF(?, ''), ?) "
             "ON CONFLICT(key) DO UPDATE SET "
             "  agent_id = excluded.agent_id, "
             "  model = excluded.model, "
-            "  system_hash = COALESCE(excluded.system_hash, sessions.system_hash), "
+            "  system_hash = COALESCE(NULLIF(excluded.system_hash, ''), sessions.system_hash), "
             "  updated_at = excluded.updated_at",
             (key, agent_id, model, system_hash, int(time.time())),
         )

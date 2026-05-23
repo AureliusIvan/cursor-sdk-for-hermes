@@ -18,6 +18,11 @@ Environment=HERMES_CURSOR_PROXY_PORT=8765
 # tiktoken's default cache is /tmp/data-gym-cache (world-readable, predictable
 # path). Pin to a per-user cache dir so a hostile local user can't preseed it.
 Environment=TIKTOKEN_CACHE_DIR=%h/.cache/tiktoken
+# systemd treats missing paths in ReadWritePaths= as a fatal config error.
+# Ensure the tiktoken cache dir exists on a fresh install before the unit
+# tries to namespace it. The leading "-" makes the pre-step tolerant of
+# the dir already existing.
+ExecStartPre=-/usr/bin/mkdir -p %h/.cache/tiktoken %h/.cache/hermes-cursor-proxy
 ExecStart=%h/tools/hermes-plugins/proxy/.venv/bin/hermes-cursor-proxy
 Restart=on-failure
 RestartSec=3
