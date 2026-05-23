@@ -29,6 +29,9 @@ log = logging.getLogger("hermes-cursor-proxy.bridge")
 # inside the typical 60s default httpx read timeout.
 _KEEPALIVE_INTERVAL_S = 15.0
 
+# Sentinel: logged once if tiktoken is missing so we don't spam.
+_TIKTOKEN_UNAVAILABLE_LOGGED = False
+
 
 # ---- request rendering ----------------------------------------------------
 
@@ -79,27 +82,20 @@ def latest_user_text(messages: list[dict[str, Any]]) -> str:
 def render_resume_text(messages: list[dict[str, Any]]) -> str:
     """Render the text to send on a resume turn.
 
-    If the request contains system messages, prepend them as a
-    ``<SYSTEM>...</SYSTEM>`` block so mid-session system-prompt updates are
-    not silently dropped. If there are no system messages, returns only the
-    latest user text (identical to ``latest_user_text``).
+    Returns only the latest user message. System messages are intentionally
+    dropped on resume: Composer keeps using its first-turn system context
+    (already injected at cold-start via render_initial_prompt). Re-injecting
+    ``<SYSTEM>`` blocks on every resume turn wastes kilobytes of tokens per
+    turn and does *not* update Composer's actual system context — those blocks
+    are interpreted as user-turn roleplay inside the running conversation, not
+    as new instructions. Dropping them on resume is therefore both cheaper and
+    more correct.
+
+    Known limitation: mid-session system-prompt changes are not propagated to
+    an already-running Composer agent. A new session (different conversation
+    key) picks them up at cold-start via render_initial_prompt.
     """
-    system_parts: list[str] = []
-    for m in messages:
-        if (m.get("role") or "").lower() == "system":
-            content = _flatten_content(m.get("content"))
-            if content:
-                system_parts.append(content)
-
-    user_text = latest_user_text(messages)
-
-    if not system_parts:
-        return user_text
-
-    system_block = "<SYSTEM>\n" + "\n\n".join(system_parts) + "\n</SYSTEM>"
-    if user_text:
-        return system_block + "\n\n" + user_text
-    return system_block
+    return latest_user_text(messages)
 
 
 def _flatten_content(content: Any) -> str:
@@ -135,6 +131,9 @@ class StreamState:
     finish_reason: str = "stop"
     usage: dict[str, Any] | None = None
     unknown_event_types: set[str] = field(default_factory=set)
+    # Accumulated text for local token estimation (fix #5).
+    input_text: str = ""
+    output_text: str = ""
 
 
 def new_completion_id() -> str:
@@ -273,37 +272,93 @@ def _process_event(ev: Any, state: StreamState) -> str | None:
     return None
 
 
-async def _iter_with_keepalive(run, interval: float = _KEEPALIVE_INTERVAL_S):
-    """Wrap ``run.stream()`` and emit ("keepalive", None) entries every
-    `interval` seconds of silence."""
-    aiter = run.stream().__aiter__()
-    while True:
-        try:
-            ev = await asyncio.wait_for(aiter.__anext__(), timeout=interval)
-        except asyncio.TimeoutError:
-            yield ("keepalive", None)
-            continue
-        except StopAsyncIteration:
-            return
-        yield ("event", ev)
+async def _iter_with_keepalive(
+    run,
+    req: Any = None,
+    interval: float = _KEEPALIVE_INTERVAL_S,
+) -> AsyncIterator[tuple[str, Any]]:
+    """Wrap ``run.stream()`` and yield tagged tuples.
 
+    Yields:
+        ``("event", ev)``      — a real SDK event from the stream.
+        ``("keepalive", None)``— no event arrived within *interval* seconds.
+        ``("disconnect", None)``— client disconnected (only when *req* given).
 
-def _map_run_result_usage(result: Any) -> dict[str, Any]:
-    """Map a cursor_sdk RunResult to an OpenAI-shaped usage dict.
-
-    RunResult carries no per-token counters — only ``duration_ms`` and the
-    full response text in ``result``.  We synthesise a minimal OpenAI usage
-    object so the shape is valid; callers that need real token counts should
-    post-process with a local tokeniser.
+    The disconnect check runs every ~1 s so cancellation latency is at most
+    ~1 s regardless of how long Composer is silent (previously up to 15 s).
+    Keepalives are still emitted on the full *interval* cadence.
     """
-    # Approximate completion tokens from the result text length (rough 4-char
-    # heuristic) so the field is non-zero and useful for rate-limiting math.
-    result_text: str = getattr(result, "result", "") or ""
-    approx_completion = max(1, len(result_text) // 4)
+    aiter = run.stream().__aiter__()
+    loop = asyncio.get_running_loop()
+    next_task: asyncio.Task = loop.create_task(aiter.__anext__())
+    deadline = loop.time() + interval
+
+    while True:
+        remaining = max(0.0, deadline - loop.time())
+        done, _ = await asyncio.wait({next_task}, timeout=min(remaining, 1.0))
+
+        # Disconnect probe (every loop iteration, i.e. every ~1 s max).
+        if req is not None:
+            try:
+                if await req.is_disconnected():
+                    next_task.cancel()
+                    yield ("disconnect", None)
+                    return
+            except Exception:
+                pass
+
+        if done:
+            try:
+                yield ("event", next_task.result())
+            except StopAsyncIteration:
+                return
+            next_task = loop.create_task(aiter.__anext__())
+            deadline = loop.time() + interval
+        elif loop.time() >= deadline:
+            yield ("keepalive", None)
+            deadline = loop.time() + interval
+
+
+# ---- local token estimation -----------------------------------------------
+
+
+def _estimate_usage(input_text: str, output_text: str) -> dict[str, int]:
+    """Estimate token counts locally without calling run.wait().
+
+    Uses tiktoken (cl100k_base) when available; falls back to len(text)//4
+    heuristic if tiktoken is not installed. The fallback is logged INFO once.
+
+    Args:
+        input_text: The rendered prompt sent to Composer.
+        output_text: All text-delta content accumulated from the stream.
+
+    Returns:
+        Dict with prompt_tokens, completion_tokens, total_tokens.
+    """
+    global _TIKTOKEN_UNAVAILABLE_LOGGED
+
+    # TODO(ops): add tiktoken to proxy/pyproject.toml dependencies so the
+    # cluster install picks it up automatically.
+    try:
+        import tiktoken  # noqa: PLC0415
+        enc = tiktoken.get_encoding("cl100k_base")
+        prompt_tokens = len(enc.encode(input_text)) if input_text else 0
+        completion_tokens = len(enc.encode(output_text)) if output_text else 0
+    except ImportError:
+        if not _TIKTOKEN_UNAVAILABLE_LOGGED:
+            log.info(
+                "tiktoken not installed; falling back to len//4 token approximation. "
+                "Add tiktoken to proxy/pyproject.toml for accurate counts."
+            )
+            _TIKTOKEN_UNAVAILABLE_LOGGED = True
+        prompt_tokens = max(0, len(input_text) // 4)
+        completion_tokens = max(0, len(output_text) // 4)
+
+    total_tokens = prompt_tokens + completion_tokens
     return {
-        "prompt_tokens": 0,
-        "completion_tokens": approx_completion,
-        "total_tokens": approx_completion,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
     }
 
 
@@ -316,35 +371,32 @@ async def cursor_stream_to_sse(
         run: cursor_sdk AsyncRun instance.
         state: mutable StreamState accumulator.
         req: optional FastAPI Request; when provided, disconnection is polled
-            each iteration and triggers ``run.cancel()``.
+            every ~1 s and triggers ``run.cancel()``.
     """
     yield sse_chunk(state, delta={"role": "assistant", "content": ""})
 
     cancelled = False
     try:
-        async for kind, ev in _iter_with_keepalive(run):
-            # --- cancellation check ----------------------------------------
-            if req is not None:
+        async for kind, ev in _iter_with_keepalive(run, req=req):
+            if kind == "disconnect":
+                log.info("client disconnected, cancelling run %s", run.run_id)
                 try:
-                    disconnected = await req.is_disconnected()
+                    await run.cancel()
                 except Exception:
-                    disconnected = False
-                if disconnected:
-                    log.info(
-                        "client disconnected, cancelling run %s", run.run_id
+                    log.warning(
+                        "run.cancel() failed for run_id=%s; run may continue orphaned",
+                        run.run_id,
+                        exc_info=True,
                     )
-                    try:
-                        await run.cancel()
-                    except Exception:
-                        log.exception("run.cancel() failed")
-                    cancelled = True
-                    break
-            # ---------------------------------------------------------------
+                    await asyncio.shield(asyncio.sleep(0.1))
+                cancelled = True
+                break
             if kind == "keepalive":
                 yield sse_keepalive()
                 continue
             delta_text = _process_event(ev, state)
             if delta_text:
+                state.output_text += delta_text
                 yield sse_chunk(state, delta={"content": delta_text})
         # Stream exhausted without exception (and not cancelled) — turn ended cleanly.
         if not cancelled:
@@ -362,7 +414,11 @@ async def cursor_stream_to_sse(
     # bridge in a state where subsequent requests fail with
     # "All connection attempts failed". Until cursor-sdk exposes a way
     # to recover usage post-stream that does NOT re-open the stream,
-    # we omit usage. See history at /home/ivan/tools/hermes-plugins.
+    # we estimate usage locally. See history at /home/ivan/tools/hermes-plugins.
+
+    # Populate usage via local estimation.
+    if state.include_usage and state.turn_ended_cleanly:
+        state.usage = _estimate_usage(state.input_text, state.output_text)
 
     # Empty-response guard: if cursor renamed events, we may have streamed
     # zero text but still seen turn-ended. Flag that as an error so Hermes
@@ -401,31 +457,31 @@ async def cursor_run_to_blocking(
         run: cursor_sdk AsyncRun instance.
         state: mutable StreamState accumulator.
         req: optional FastAPI Request; when provided, disconnection is polled
-            after each event and triggers ``run.cancel()``.
+            every ~1 s and triggers ``run.cancel()``.
     """
     text_parts: list[str] = []
     cancelled = False
     try:
-        async for ev in run.stream():
-            # --- cancellation check ----------------------------------------
-            if req is not None:
+        async for kind, ev in _iter_with_keepalive(run, req=req):
+            if kind == "disconnect":
+                log.info("client disconnected, cancelling run %s", run.run_id)
                 try:
-                    disconnected = await req.is_disconnected()
+                    await run.cancel()
                 except Exception:
-                    disconnected = False
-                if disconnected:
-                    log.info(
-                        "client disconnected, cancelling run %s", run.run_id
+                    log.warning(
+                        "run.cancel() failed for run_id=%s; run may continue orphaned",
+                        run.run_id,
+                        exc_info=True,
                     )
-                    try:
-                        await run.cancel()
-                    except Exception:
-                        log.exception("run.cancel() failed")
-                    cancelled = True
-                    break
-            # ---------------------------------------------------------------
+                    await asyncio.shield(asyncio.sleep(0.1))
+                cancelled = True
+                break
+            if kind == "keepalive":
+                # No SSE to emit in blocking mode; just continue.
+                continue
             delta = _process_event(ev, state)
             if delta:
+                state.output_text += delta
                 text_parts.append(delta)
         if not cancelled:
             state.turn_ended_cleanly = True
@@ -435,7 +491,9 @@ async def cursor_run_to_blocking(
         text_parts.append(f"\n\n[stream error: {type(exc).__name__}]")
 
     # See the matching comment in cursor_stream_to_sse for why we don't
-    # call run.wait() here — it kills the bridge subprocess. Usage omitted.
+    # call run.wait() here — it kills the bridge subprocess. Estimate locally.
+    if state.turn_ended_cleanly:
+        state.usage = _estimate_usage(state.input_text, state.output_text)
 
     if not state.saw_any_text and state.finish_reason == "stop" and not cancelled:
         state.finish_reason = "error"
