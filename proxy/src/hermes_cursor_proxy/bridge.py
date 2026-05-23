@@ -179,43 +179,69 @@ def _arg_hint(args: Any) -> str:
 def _process_event(ev: Any, state: StreamState) -> str | None:
     """Map one cursor_sdk event → OpenAI-style content chunk text (or None).
 
-    Returns the text to emit as a content delta, or None to skip the event.
-    Mutates state.usage / saw_any_text / turn_ended_cleanly as needed.
+    ``run.stream()`` yields SDK*Message dataclasses (not the ``*Update``
+    classes — those come from ``run.events()``). Each ``SDKAssistantMessage``
+    carries a chunk of the response in its ``message.content`` blocks as a
+    delta, so we emit each text-block's text as it arrives.
+
     Unknown event types are recorded once for end-of-stream logging.
     """
     etype = getattr(ev, "type", None)
 
-    if etype == "text-delta":
-        text = getattr(ev, "text", "") or ""
-        if text:
-            state.saw_any_text = True
-            return text
+    if etype == "assistant":
+        msg = getattr(ev, "message", None)
+        if msg is None:
+            return None
+        out: list[str] = []
+        for block in getattr(msg, "content", ()) or ():
+            btype = getattr(block, "type", None)
+            if btype == "text":
+                t = getattr(block, "text", "") or ""
+                if t:
+                    state.saw_any_text = True
+                    out.append(t)
+            elif btype == "tool_use":
+                # Composer occasionally emits inline tool_use blocks; show
+                # them as an annotation rather than as raw JSON.
+                tool_call = {
+                    "name": getattr(block, "name", "") or "",
+                    "args": getattr(block, "input", None),
+                }
+                out.append(format_tool_started(tool_call))
+        return "".join(out) or None
+
+    if etype == "tool_call":
+        # SDKToolUseMessage — Composer's internal tool invocation. Surface
+        # as inline narration on start/completion.
+        status = str(getattr(ev, "status", "") or "")
+        tool_call = {
+            "name": getattr(ev, "name", "") or "tool",
+            "args": getattr(ev, "args", None),
+        }
+        if status == "running":
+            return format_tool_started(tool_call)
+        if status in ("completed", "error", "success", "ok"):
+            return format_tool_completed(tool_call, status) or None
         return None
 
-    if etype == "tool-call-started":
-        return format_tool_started(getattr(ev, "tool_call", None))
-
-    if etype == "tool-call-completed":
-        tc = getattr(ev, "tool_call", None)
-        status = tc.get("status") if isinstance(tc, dict) else None
-        return format_tool_completed(tc, status) or None
-
-    if etype == "turn-ended":
-        usage = getattr(ev, "usage", None)
-        if usage:
-            state.usage = dict(usage) if not isinstance(usage, dict) else usage
-        state.turn_ended_cleanly = True
+    if etype == "thinking":
+        # Drop for now — emitting it as content would mix reasoning into the
+        # final assistant message. A future iteration could surface this as
+        # `delta.reasoning_content` if Hermes UI renders it.
         return None
 
-    # Intentionally dropped: thinking-delta, step-started/completed,
-    # token-delta, partial-tool-call, user-message-appended.
-    if etype in (
-        "thinking-delta", "step-started", "step-completed", "token-delta",
-        "partial-tool-call", "user-message-appended",
-    ):
+    if etype == "status":
+        # Bookend events: 'running' / 'completed' / 'error' etc. Update the
+        # finish_reason on terminal status; don't emit content.
+        status = str(getattr(ev, "status", "") or "").lower()
+        if status in ("error", "failed", "cancelled", "canceled"):
+            state.finish_reason = "error"
         return None
 
-    # Anything else is a renamed/new event type — record once.
+    if etype in ("system", "task", "user"):
+        # System / task / user echo messages — not content.
+        return None
+
     if etype:
         state.unknown_event_types.add(str(etype))
     return None
@@ -248,8 +274,8 @@ async def cursor_stream_to_sse(run, state: StreamState) -> AsyncIterator[str]:
             delta_text = _process_event(ev, state)
             if delta_text:
                 yield sse_chunk(state, delta={"content": delta_text})
-            if state.turn_ended_cleanly:
-                break
+        # Stream exhausted without exception — turn ended cleanly.
+        state.turn_ended_cleanly = True
     except Exception as exc:
         log.exception("stream aborted: %s", type(exc).__name__)
         state.finish_reason = "error"
@@ -292,8 +318,7 @@ async def cursor_run_to_blocking(run, state: StreamState) -> dict[str, Any]:
             delta = _process_event(ev, state)
             if delta:
                 text_parts.append(delta)
-            if state.turn_ended_cleanly:
-                break
+        state.turn_ended_cleanly = True
     except Exception as exc:
         log.exception("blocking run aborted: %s", type(exc).__name__)
         state.finish_reason = "error"
