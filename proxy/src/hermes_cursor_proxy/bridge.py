@@ -29,6 +29,17 @@ log = logging.getLogger("hermes-cursor-proxy.bridge")
 # inside the typical 60s default httpx read timeout.
 _KEEPALIVE_INTERVAL_S = 15.0
 
+# Whether to surface Composer's internal tool activity as inline text in the
+# assistant message (e.g. `[read foo.md]`, `[edit bar.py]`). Default OFF: most
+# downstream surfaces (especially WhatsApp via the Hermes gateway) flatten the
+# whole reply into a single bubble, so the annotations clutter the response
+# without giving the bubble-by-step UX you'd get from a tool-using model.
+# Set HERMES_CURSOR_PROXY_SHOW_TOOLS=1 to re-enable.
+import os as _os  # noqa: E402  (kept local to make the env read explicit)
+_SHOW_TOOL_NARRATION = _os.environ.get(
+    "HERMES_CURSOR_PROXY_SHOW_TOOLS", ""
+).strip().lower() in ("1", "true", "yes")
+
 # Sentinel: logged once if tiktoken is missing so we don't spam.
 _TIKTOKEN_UNAVAILABLE_LOGGED = False
 
@@ -214,6 +225,8 @@ _INTERESTING_TOOL_FIELDS = ("path", "file", "filename", "command", "cmd", "url",
 
 
 def format_tool_started(tool_call: Any) -> str:
+    if not _SHOW_TOOL_NARRATION:
+        return ""
     if not isinstance(tool_call, dict):
         return ""
     name = tool_call.get("name") or "tool"
@@ -223,6 +236,8 @@ def format_tool_started(tool_call: Any) -> str:
 
 
 def format_tool_completed(tool_call: Any, status: str | None) -> str:
+    if not _SHOW_TOOL_NARRATION:
+        return ""
     if status and status not in ("completed", "success", "ok"):
         return f" ↳ _{status}_\n"
     return ""
