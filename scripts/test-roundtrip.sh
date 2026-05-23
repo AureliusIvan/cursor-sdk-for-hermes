@@ -48,19 +48,31 @@ else
     bad "composer-fast missing — response: $MODELS"
 fi
 
-section "3. /v1/models with a bad key returns 401"
-CODE=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 10 \
-    -H "Authorization: Bearer crsr_clearly_fake_invalid_key" \
-    -H "X-Hermes-Skip-Env-Key: 1" \
-    "$PROXY/v1/models" || echo "000")
-# Note: by design env CURSOR_API_KEY wins over Bearer, so this only fails if
-# the env-side key is itself bad. A 200 here means the env key is good.
-if [[ "$CODE" == "200" ]]; then
-    ok "env-side key wins (Bearer with fake key still passed validation; env is good)"
-elif [[ "$CODE" == "401" ]]; then
-    ok "bad key rejected with 401"
+section "3. error responses use OpenAI-shaped envelope (not FastAPI default)"
+# A request missing required fields should be rejected with a 4xx, AND the body
+# should be { "error": { "message": ..., "type": ..., "code": ... } } — not
+# FastAPI's default {"detail": ...}, which OpenAI SDK clients can't parse.
+RESP=$(curl -sS -w "\n__CODE__%{http_code}" --max-time 10 -X POST \
+    "$PROXY/v1/chat/completions" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer $KEY" \
+    -d '{"model":"composer-2.5"}')
+CODE=$(echo "$RESP" | sed -n 's/.*__CODE__//p')
+BODY=$(echo "$RESP" | sed '$ d')
+if [[ "$CODE" =~ ^[45][0-9][0-9]$ ]]; then
+    ok "malformed request rejected with $CODE"
 else
-    bad "expected 401 or 200, got $CODE"
+    bad "expected 4xx/5xx for malformed body, got $CODE — body: $BODY"
+fi
+if echo "$BODY" | grep -q '"error":' && echo "$BODY" | grep -q '"type":'; then
+    ok 'body contains "error":{...,"type":...} envelope'
+else
+    bad "missing OpenAI error envelope — body: $BODY"
+fi
+if echo "$BODY" | grep -q '"detail":'; then
+    bad "body still contains FastAPI default \"detail\" key — body: $BODY"
+else
+    ok 'no leaked FastAPI "detail" key'
 fi
 
 section "4. blocking chat completion"

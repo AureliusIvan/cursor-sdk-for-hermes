@@ -43,6 +43,26 @@ hermes chat -q "hello" --provider cursor --model composer-2.5
 
 Requires `CURSOR_API_KEY` exported (the proxy passes it through to `cursor-sdk`).
 
+## Threat model
+
+This proxy is designed for **a single user on their own laptop**, bound to
+loopback (`127.0.0.1`) only. It is **not** a multi-tenant service: there is no
+per-caller authentication beyond a shared `CURSOR_API_KEY`, and any process on
+the machine that can reach `127.0.0.1:8765` can issue requests under that key.
+Don't expose the port to a LAN.
+
+Composer needs a filesystem workspace to operate on. The proxy enforces an
+allowlist via `HERMES_CURSOR_PROXY_CWD` (and optionally
+`HERMES_CURSOR_PROXY_WORKSPACE_ALLOWLIST`); the per-request `x-workspace`
+header is rejected with 400 unless its resolved real path sits under one of
+those roots. The default scaffold picks a narrow directory (`~/Project` if
+present, else `~/tmp/cursor-workspace`) so a stray header can't walk the whole
+home dir. **TOCTOU on workspace paths is explicitly out of scope** — between
+the allowlist check and Composer actually opening files, a symlink could be
+swapped. Defending against that would require O_PATH fd handling end-to-end
+and is overkill for a single-user dev box; if you ever multi-tenant this, fix
+that first.
+
 ## Architecture caveat
 
 Composer runs its own tools internally (edit, run, read). When Hermes selects

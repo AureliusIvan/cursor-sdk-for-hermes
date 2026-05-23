@@ -27,6 +27,15 @@ ENV_FILE="$ENV_DIR/env"
 ( umask 077 && mkdir -p "$ENV_DIR" )
 chmod 700 "$ENV_DIR"
 if [[ ! -f "$ENV_FILE" ]]; then
+    # Pick a narrow default workspace rather than $HOME so a stray
+    # x-workspace request can't reach the user's whole home dir.
+    if [[ -d "$HOME/Project" ]]; then
+        DEFAULT_CWD="$HOME/Project"
+    else
+        DEFAULT_CWD="$HOME/tmp/cursor-workspace"
+        ( umask 077 && mkdir -p "$DEFAULT_CWD" )
+        chmod 700 "$DEFAULT_CWD"
+    fi
     ( umask 077 && cat > "$ENV_FILE" <<EOF
 # Hermes ↔ Cursor proxy environment.
 # Set CURSOR_API_KEY to your Cursor API key (or leave blank and pass
@@ -36,7 +45,12 @@ CURSOR_API_KEY=
 # REQUIRED: the directory Composer is allowed to operate on. The proxy
 # refuses to start without this so it can't accidentally edit files in
 # your whole home dir. Point at the repo you want Composer to work in.
-HERMES_CURSOR_PROXY_CWD=$HOME
+HERMES_CURSOR_PROXY_CWD=$DEFAULT_CWD
+# To let callers pick from multiple workspaces via the x-workspace header,
+# uncomment and edit the allowlist below (colon-separated absolute paths).
+# Only paths under one of these roots will be accepted; anything else
+# returns 400. Without this, only HERMES_CURSOR_PROXY_CWD is allowed.
+# HERMES_CURSOR_PROXY_WORKSPACE_ALLOWLIST=/path1:/path2
 
 # Optional:
 # HERMES_CURSOR_PROXY_PORT=8765
