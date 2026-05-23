@@ -136,14 +136,39 @@ async def _unhandled_handler(_req: Request, exc: Exception) -> JSONResponse:
 
 
 def _resolve_api_key(req: Request) -> str:
+    """Resolve which API key to forward to cursor-sdk.
+
+    Precedence: env > Authorization header. The proxy is loopback-only and
+    single-user, so the locally-configured key (managed by the user via the
+    systemd env file) is the source of truth. Callers like Hermes don't
+    typically know the real Cursor key — they only know whatever they
+    stashed for the provider, which may be a placeholder. Letting that win
+    over our env-side key produces a confusing 401 from Cursor.
+
+    Set HERMES_CURSOR_PROXY_REQUIRE_BEARER=1 to invert this (header wins, env
+    is the fallback) for cases where the caller really is authoritative.
+    """
+    header_wins = os.environ.get("HERMES_CURSOR_PROXY_REQUIRE_BEARER", "").strip() in ("1", "true", "yes")
+    env_key = os.environ.get("CURSOR_API_KEY", "").strip()
     auth = req.headers.get("authorization", "")
+    bearer = ""
     if auth.lower().startswith("bearer "):
-        key = auth.split(None, 1)[1].strip()
-        if key:
-            return key
-    key = os.environ.get("CURSOR_API_KEY", "").strip()
-    if key:
-        return key
+        bearer = auth.split(None, 1)[1].strip()
+
+    if header_wins:
+        if bearer:
+            return bearer
+        if env_key:
+            log.info("api-key: env (header missing in HEADER_WINS mode)")
+            return env_key
+    else:
+        if env_key:
+            if bearer and bearer != env_key:
+                log.info("api-key: env (overriding caller's Bearer)")
+            return env_key
+        if bearer:
+            return bearer
+
     raise HTTPException(
         status_code=401,
         detail="No Cursor API key: send Authorization: Bearer <key> or set CURSOR_API_KEY.",
