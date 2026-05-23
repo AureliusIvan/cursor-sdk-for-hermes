@@ -1,0 +1,2 @@
+[console_scripts]
+hermes-cursor-proxy = hermes_cursor_proxy.__main__:main

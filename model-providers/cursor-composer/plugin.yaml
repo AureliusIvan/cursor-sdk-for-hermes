@@ -1,0 +1,4 @@
+name: cursor-composer
+kind: model-provider
+version: "0.1.0"
+description: Cursor Composer (composer-2.5 / composer-fast) via a local OpenAI-compatible proxy that drives cursor-sdk.

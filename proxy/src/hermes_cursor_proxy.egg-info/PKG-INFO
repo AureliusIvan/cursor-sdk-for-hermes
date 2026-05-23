@@ -1,0 +1,8 @@
+Metadata-Version: 2.4
+Name: hermes-cursor-proxy
+Version: 0.1.0
+Summary: OpenAI-compatible proxy that drives cursor-sdk for Hermes
+Requires-Python: >=3.10
+Requires-Dist: cursor-sdk>=0.1.0
+Requires-Dist: fastapi>=0.110
+Requires-Dist: uvicorn[standard]>=0.27

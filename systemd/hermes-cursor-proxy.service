@@ -1,0 +1,23 @@
+[Unit]
+Description=Hermes ↔ Cursor Composer OpenAI-compatible proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# CURSOR_API_KEY is expected to live in ~/.config/hermes-cursor-proxy/env
+# (chmod 600). EnvironmentFile=- means "skip silently if absent" so the
+# service can still come up and emit a clear 401 from the HTTP layer.
+EnvironmentFile=-%h/.config/hermes-cursor-proxy/env
+Environment=HERMES_CURSOR_PROXY_HOST=127.0.0.1
+Environment=HERMES_CURSOR_PROXY_PORT=8765
+ExecStart=%h/tools/hermes-plugins/proxy/.venv/bin/hermes-cursor-proxy
+Restart=on-failure
+RestartSec=3
+# Loopback-only; no need for broader sandbox tightening, but keep the
+# process from doing anything surprising.
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
