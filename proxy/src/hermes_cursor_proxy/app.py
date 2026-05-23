@@ -13,6 +13,7 @@ annotations instead of synthesising Hermes-side ``tool_calls``.
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
 import logging
 import os
@@ -44,11 +45,29 @@ log = logging.getLogger("hermes-cursor-proxy.app")
 # ---- auth-validation cache -----------------------------------------------
 # Keyed by SHA-256(api_key). Values: (is_valid: bool, expires_at: float).
 # TTL is 60 s for both positive and negative results.
-_AUTH_CACHE: dict[str, tuple[bool, float]] = {}
+#
+# Implemented as an OrderedDict with a 256-entry LRU cap. On read we call
+# move_to_end() to mark recency; on insert we evict the oldest entry when
+# we would exceed 256.
+#
+# Thread/concurrency safety: Python's GIL makes individual dict operations
+# (get, __setitem__, pop, move_to_end) atomic at the bytecode level. This
+# function is always called from async request handlers that run on the same
+# event-loop thread, so there is no concurrent mutation. No asyncio.Lock is
+# needed here — adding one would be dead weight and would create false
+# contention under high request rates.
+_AUTH_CACHE: collections.OrderedDict[str, tuple[bool, float]] = collections.OrderedDict()
 _AUTH_CACHE_TTL = 60.0
+_AUTH_CACHE_MAX = 256
 
 _ALLOWED_MODELS = ("composer-2.5", "composer-fast")
 _STRICT_MODELS = os.environ.get("HERMES_CURSOR_PROXY_STRICT_MODELS", "").strip() in ("1", "true", "yes")
+
+# ---- bridge auto-relaunch ------------------------------------------------
+# A single lock ensures that if multiple concurrent requests all detect a
+# dead bridge simultaneously, only the first one relaunches it; the rest wait
+# and then inherit the fresh client.
+_bridge_relaunch_lock = asyncio.Lock()
 
 
 def _resolve_cwd() -> Path:
@@ -89,13 +108,20 @@ def _validate_workspace_header(raw_header: str, allowlist: list[Path]) -> Path:
         Resolved, validated Path.
 
     Raises:
-        HTTPException: 400 if path is not absolute, not a directory, or not
+        HTTPException: 400 if path contains null bytes / is otherwise
+            malformed, is not absolute, is not a directory, or is not
             under any allowlisted root.
     """
-    candidate = Path(raw_header.strip())
+    try:
+        candidate = Path(raw_header.strip())
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, f"x-workspace is not a valid path: {exc}") from exc
     if not candidate.is_absolute():
         raise HTTPException(400, f"x-workspace must be an absolute path: {raw_header!r}")
-    resolved = candidate.resolve()
+    try:
+        resolved = candidate.resolve()
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, f"x-workspace could not be resolved: {exc}") from exc
     if not resolved.is_dir():
         raise HTTPException(400, f"x-workspace does not exist or is not a directory: {resolved}")
     for root in allowlist:
@@ -186,6 +212,42 @@ async def _unhandled_handler(_req: Request, exc: Exception) -> JSONResponse:
     return _openai_error(500, type(exc).__name__, "internal_error")
 
 
+# ---- bridge health / auto-relaunch ---------------------------------------
+
+
+async def _ensure_bridge_alive(app_: FastAPI) -> AsyncClient:
+    """Probe the bridge via ping(); relaunch it under the lock if dead.
+
+    Multiple concurrent callers that all detect a dead bridge will queue on
+    ``_bridge_relaunch_lock``. The first relaunches and swaps
+    ``app.state.sdk_client``; subsequent callers re-probe the now-fresh
+    client and return immediately.
+
+    Returns:
+        A live ``AsyncClient`` (either the existing one or a freshly launched
+        replacement).
+    """
+    async with _bridge_relaunch_lock:
+        client: AsyncClient = app_.state.sdk_client
+        try:
+            await client.ping()
+            return client
+        except Exception:
+            pass  # bridge is dead — fall through to relaunch
+
+        workspace = str(app_.state.cwd)
+        log.warning("bridge subprocess died, relaunching at %s", workspace)
+        try:
+            await client.aclose()
+        except Exception:
+            log.debug("aclose of dead bridge raised (expected)", exc_info=True)
+
+        new_client = await AsyncClient.launch_bridge(workspace=workspace)
+        app_.state.sdk_client = new_client
+        log.warning("bridge subprocess relaunched at %s", workspace)
+        return new_client
+
+
 # ---- request helpers -----------------------------------------------------
 
 
@@ -244,7 +306,11 @@ def _auth_cache_key(api_key: str) -> str:
 
 
 async def _validate_api_key_cached(sdk_client: AsyncClient, api_key: str) -> bool:
-    """Validate api_key via client.me(), with 60 s TTL cache for both outcomes.
+    """Validate api_key via client.me(), with 60 s TTL LRU cache.
+
+    Cache is capped at ``_AUTH_CACHE_MAX`` entries (256). The OrderedDict
+    is maintained in LRU order: reads move the entry to the end; inserts
+    evict the oldest entry when the cap is exceeded.
 
     Returns True if valid, False if AuthenticationError.
     Raises for other SDK errors (network, server, etc.) so the caller can
@@ -256,22 +322,31 @@ async def _validate_api_key_cached(sdk_client: AsyncClient, api_key: str) -> boo
     if entry is not None:
         is_valid, expires_at = entry
         if now < expires_at:
+            _AUTH_CACHE.move_to_end(cache_key)
             return is_valid
         # Expired — evict and re-probe.
         _AUTH_CACHE.pop(cache_key, None)
 
     try:
         await sdk_client.me(api_key=api_key)
-        _AUTH_CACHE[cache_key] = (True, now + _AUTH_CACHE_TTL)
-        return True
+        result = True
     except cursor_errors.AuthenticationError:
-        _AUTH_CACHE[cache_key] = (False, now + _AUTH_CACHE_TTL)
-        return False
+        result = False
+
+    _AUTH_CACHE[cache_key] = (result, now + _AUTH_CACHE_TTL)
+    _AUTH_CACHE.move_to_end(cache_key)
+    # Evict oldest entries while over the cap.
+    while len(_AUTH_CACHE) > _AUTH_CACHE_MAX:
+        _AUTH_CACHE.popitem(last=False)
+    return result
 
 
 @app.get("/v1/models")
 async def list_models(req: Request) -> Any:
-    sdk_client: AsyncClient = app.state.sdk_client
+    sdk_client: AsyncClient | None = getattr(app.state, "sdk_client", None)
+    if sdk_client is None:
+        return _openai_error(503, "proxy starting, retry shortly", "internal_error")
+
     api_key = _resolve_api_key(req)
 
     valid = await _validate_api_key_cached(sdk_client, api_key)
@@ -290,6 +365,10 @@ async def list_models(req: Request) -> Any:
 
 @app.post("/v1/chat/completions")
 async def chat_completions(req: Request) -> Any:
+    sdk_client: AsyncClient | None = getattr(app.state, "sdk_client", None)
+    if sdk_client is None:
+        return _openai_error(503, "proxy starting, retry shortly", "internal_error")
+
     body = await req.json()
     messages = body.get("messages") or []
     if not isinstance(messages, list) or not messages:
@@ -307,7 +386,6 @@ async def chat_completions(req: Request) -> Any:
     )
     api_key = _resolve_api_key(req)
 
-    sdk_client: AsyncClient = app.state.sdk_client
     cwd: Path = app.state.cwd
     allowlist: list[Path] = app.state.workspace_allowlist
 
@@ -319,10 +397,29 @@ async def chat_completions(req: Request) -> Any:
     else:
         request_cwd = cwd
 
+    # Resolve reasoning_effort once — needed for both create and resume paths.
+    _VALID_REASONING_EFFORTS = {"low", "medium", "high"}
+    reasoning_effort = body.get("reasoning_effort")
+    model_params: list[ModelParameterValue] | None = None
+    if reasoning_effort is not None:
+        if reasoning_effort in _VALID_REASONING_EFFORTS:
+            model_params = [ModelParameterValue(id="thinking", value=reasoning_effort)]
+            log.info("reasoning_effort=%s → ModelParameterValue(thinking)", reasoning_effort)
+        else:
+            log.info("unknown reasoning_effort=%r — ignoring", reasoning_effort)
+
+    # Build the ModelSelection used for both create and every send().
+    model_selection = (
+        ModelSelection(id=model_id, params=model_params)
+        if model_params is not None
+        else ModelSelection(id=model_id)
+    )
+
     key = sessions.conv_key(messages)
     cached_agent_id = await asyncio.to_thread(sessions.get, key)
 
     agent = None
+    _resumed = False
     if cached_agent_id:
         if workspace_header:
             log.info(
@@ -334,26 +431,13 @@ async def chat_completions(req: Request) -> Any:
             agent = await sdk_client.resume_agent(cached_agent_id)
             send_text = render_resume_text(messages) or render_initial_prompt(messages)
             log.info("resume agent_id=%s key=%s", cached_agent_id, key[:12])
+            _resumed = True
         except Exception as exc:
             log.warning("resume failed (%s); falling back to create", type(exc).__name__)
             await asyncio.to_thread(sessions.forget, key)
             agent = None
 
     if agent is None:
-        _VALID_REASONING_EFFORTS = {"low", "medium", "high"}
-        reasoning_effort = body.get("reasoning_effort")
-        model_params: list[ModelParameterValue] | None = None
-        if reasoning_effort is not None:
-            if reasoning_effort in _VALID_REASONING_EFFORTS:
-                model_params = [ModelParameterValue(id="thinking", value=reasoning_effort)]
-                log.info("reasoning_effort=%s → ModelParameterValue(thinking)", reasoning_effort)
-            else:
-                log.info("unknown reasoning_effort=%r — ignoring", reasoning_effort)
-        model_selection = (
-            ModelSelection(id=model_id, params=model_params)
-            if model_params is not None
-            else ModelSelection(id=model_id)
-        )
         agent = await sdk_client.create_agent(
             model=model_selection,
             api_key=api_key,
@@ -362,6 +446,7 @@ async def chat_completions(req: Request) -> Any:
         )
         send_text = render_initial_prompt(messages)
         log.info("create agent_id=%s model=%s cwd=%s key=%s", agent.agent_id, model_id, request_cwd, key[:12])
+        _resumed = False
 
     state = StreamState(
         completion_id=new_completion_id(),
@@ -370,11 +455,99 @@ async def chat_completions(req: Request) -> Any:
         include_usage=include_usage,
     )
 
-    # Re-attach the model on every send: resumed local agents lose their
-    # original ModelSelection and the SDK errors out with "Local SDK agents
-    # require an explicit model" otherwise. Harmless on cold-start (agent
-    # was created with the same model already).
-    run = await agent.send(send_text, SendOptions(model=ModelSelection(id=model_id)))
+    # Re-attach the full ModelSelection (including params) on every send:
+    # resumed local agents lose their original ModelSelection and the SDK
+    # errors out with "Local SDK agents require an explicit model" otherwise.
+    # Passing params= here also ensures reasoning_effort is honoured on
+    # every turn, not only on cold-start.
+    send_opts = SendOptions(model=model_selection)
+
+    # --- cache-poisoning resilience on resume path ---
+    # resume_agent() can succeed while the agent_id is actually stale on
+    # Cursor's side; agent.send() then raises NotFoundError, BadRequestError,
+    # or InternalServerError. When that happens on a resumed agent we treat
+    # the cache entry as poisoned, forget it, and fall back to a fresh create.
+    _RESUME_POISON_ERRORS = (
+        cursor_errors.NotFoundError,
+        cursor_errors.BadRequestError,
+        cursor_errors.InternalServerError,
+    )
+
+    async def _do_send_with_poison_guard() -> Any:
+        nonlocal agent, _resumed, send_text, send_opts
+        try:
+            run = await agent.send(send_text, send_opts)  # type: ignore[union-attr]
+            return run
+        except _RESUME_POISON_ERRORS as exc:
+            if not _resumed:
+                # Fresh create that fails — propagate normally.
+                raise
+            # Poisoned cache entry on a resumed agent — discard and recreate.
+            log.warning(
+                "poisoned cached agent_id=%s (%s); forgetting and retrying as create",
+                cached_agent_id,
+                type(exc).__name__,
+            )
+            await asyncio.to_thread(sessions.forget, key)
+            try:
+                await agent.close()
+            except Exception:
+                pass
+            # Recreate from scratch.
+            new_agent = await sdk_client.create_agent(
+                model=model_selection,
+                api_key=api_key,
+                local=LocalAgentOptions(cwd=str(request_cwd)),
+                name="hermes-session",
+            )
+            agent = new_agent
+            send_text = render_initial_prompt(messages)
+            _resumed = False
+            log.info(
+                "retry create agent_id=%s model=%s cwd=%s key=%s",
+                agent.agent_id, model_id, request_cwd, key[:12],
+            )
+            return await agent.send(send_text, send_opts)
+
+    # --- bridge NetworkError retry ---
+    # If the bridge subprocess died silently (e.g. the old run.wait() bug),
+    # all SDK calls raise NetworkError("All connection attempts failed").
+    # We detect this, relaunch the bridge under _bridge_relaunch_lock, then
+    # retry the entire agent create+send sequence once.  Only ONE retry is
+    # attempted; if the second attempt also fails we propagate normally.
+    _BRIDGE_DEAD_MARKER = "All connection attempts failed"
+
+    async def _run_with_bridge_retry() -> Any:
+        nonlocal agent, sdk_client
+        try:
+            return await _do_send_with_poison_guard()
+        except cursor_errors.NetworkError as exc:
+            if _BRIDGE_DEAD_MARKER not in str(exc):
+                raise
+            log.warning("NetworkError suggests dead bridge — attempting relaunch")
+            fresh_client = await _ensure_bridge_alive(app)
+            sdk_client = fresh_client
+            # Close the stale agent handle (best-effort).
+            try:
+                await agent.close()
+            except Exception:
+                pass
+            # Re-create the agent on the fresh client.
+            new_agent = await fresh_client.create_agent(
+                model=model_selection,
+                api_key=api_key,
+                local=LocalAgentOptions(cwd=str(request_cwd)),
+                name="hermes-session",
+            )
+            agent = new_agent
+            send_text_retry = render_initial_prompt(messages)
+            log.info(
+                "bridge-retry create agent_id=%s model=%s",
+                agent.agent_id, model_id,
+            )
+            return await agent.send(send_text_retry, send_opts)
+
+    run = await _run_with_bridge_retry()
 
     async def _persist_if_clean() -> None:
         # Only persist on a clean turn-ended; otherwise the next request
