@@ -264,7 +264,7 @@ async def chat_completions(req: Request) -> Any:
     if stream:
         async def gen():
             try:
-                async for chunk in cursor_stream_to_sse(run, state):
+                async for chunk in cursor_stream_to_sse(run, state, req=req):
                     yield chunk
             finally:
                 await _persist_if_clean()
@@ -280,7 +280,7 @@ async def chat_completions(req: Request) -> Any:
         )
 
     try:
-        payload = await cursor_run_to_blocking(run, state)
+        payload = await cursor_run_to_blocking(run, state, req=req)
     finally:
         await _persist_if_clean()
     return JSONResponse(payload)

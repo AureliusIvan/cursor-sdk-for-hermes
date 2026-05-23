@@ -262,30 +262,85 @@ async def _iter_with_keepalive(run, interval: float = _KEEPALIVE_INTERVAL_S):
         yield ("event", ev)
 
 
-async def cursor_stream_to_sse(run, state: StreamState) -> AsyncIterator[str]:
-    """Iterate a cursor_sdk AsyncRun and yield OpenAI SSE chunks."""
+def _map_run_result_usage(result: Any) -> dict[str, Any]:
+    """Map a cursor_sdk RunResult to an OpenAI-shaped usage dict.
+
+    RunResult carries no per-token counters — only ``duration_ms`` and the
+    full response text in ``result``.  We synthesise a minimal OpenAI usage
+    object so the shape is valid; callers that need real token counts should
+    post-process with a local tokeniser.
+    """
+    # Approximate completion tokens from the result text length (rough 4-char
+    # heuristic) so the field is non-zero and useful for rate-limiting math.
+    result_text: str = getattr(result, "result", "") or ""
+    approx_completion = max(1, len(result_text) // 4)
+    return {
+        "prompt_tokens": 0,
+        "completion_tokens": approx_completion,
+        "total_tokens": approx_completion,
+    }
+
+
+async def cursor_stream_to_sse(
+    run, state: StreamState, req: Any = None
+) -> AsyncIterator[str]:
+    """Iterate a cursor_sdk AsyncRun and yield OpenAI SSE chunks.
+
+    Args:
+        run: cursor_sdk AsyncRun instance.
+        state: mutable StreamState accumulator.
+        req: optional FastAPI Request; when provided, disconnection is polled
+            each iteration and triggers ``run.cancel()``.
+    """
     yield sse_chunk(state, delta={"role": "assistant", "content": ""})
 
+    cancelled = False
     try:
         async for kind, ev in _iter_with_keepalive(run):
+            # --- cancellation check ----------------------------------------
+            if req is not None:
+                try:
+                    disconnected = await req.is_disconnected()
+                except Exception:
+                    disconnected = False
+                if disconnected:
+                    log.info(
+                        "client disconnected, cancelling run %s", run.run_id
+                    )
+                    try:
+                        await run.cancel()
+                    except Exception:
+                        log.exception("run.cancel() failed")
+                    cancelled = True
+                    break
+            # ---------------------------------------------------------------
             if kind == "keepalive":
                 yield sse_keepalive()
                 continue
             delta_text = _process_event(ev, state)
             if delta_text:
                 yield sse_chunk(state, delta={"content": delta_text})
-        # Stream exhausted without exception — turn ended cleanly.
-        state.turn_ended_cleanly = True
+        # Stream exhausted without exception (and not cancelled) — turn ended cleanly.
+        if not cancelled:
+            state.turn_ended_cleanly = True
     except Exception as exc:
         log.exception("stream aborted: %s", type(exc).__name__)
         state.finish_reason = "error"
         # Surface a brief error annotation so the user sees *something*.
         yield sse_chunk(state, delta={"content": f"\n\n_[stream error: {type(exc).__name__}]_"})
 
+    # Populate usage from RunResult after a clean turn (no extra token cost).
+    if state.turn_ended_cleanly:
+        try:
+            run_result = await run.wait()
+            state.usage = _map_run_result_usage(run_result)
+        except Exception:
+            log.exception("run.wait() failed; usage will be omitted")
+
     # Empty-response guard: if cursor renamed events, we may have streamed
     # zero text but still seen turn-ended. Flag that as an error so Hermes
     # doesn't silently accept a blank assistant reply.
-    if not state.saw_any_text and state.finish_reason == "stop":
+    if not state.saw_any_text and state.finish_reason == "stop" and not cancelled:
         state.finish_reason = "error"
         log.error(
             "stream completed with no text; unknown events: %s",
@@ -310,21 +365,57 @@ async def cursor_stream_to_sse(run, state: StreamState) -> AsyncIterator[str]:
     yield sse_done()
 
 
-async def cursor_run_to_blocking(run, state: StreamState) -> dict[str, Any]:
-    """Non-streaming: drain the run, return one synthesized JSON object."""
+async def cursor_run_to_blocking(
+    run, state: StreamState, req: Any = None
+) -> dict[str, Any]:
+    """Non-streaming: drain the run, return one synthesized JSON object.
+
+    Args:
+        run: cursor_sdk AsyncRun instance.
+        state: mutable StreamState accumulator.
+        req: optional FastAPI Request; when provided, disconnection is polled
+            after each event and triggers ``run.cancel()``.
+    """
     text_parts: list[str] = []
+    cancelled = False
     try:
         async for ev in run.stream():
+            # --- cancellation check ----------------------------------------
+            if req is not None:
+                try:
+                    disconnected = await req.is_disconnected()
+                except Exception:
+                    disconnected = False
+                if disconnected:
+                    log.info(
+                        "client disconnected, cancelling run %s", run.run_id
+                    )
+                    try:
+                        await run.cancel()
+                    except Exception:
+                        log.exception("run.cancel() failed")
+                    cancelled = True
+                    break
+            # ---------------------------------------------------------------
             delta = _process_event(ev, state)
             if delta:
                 text_parts.append(delta)
-        state.turn_ended_cleanly = True
+        if not cancelled:
+            state.turn_ended_cleanly = True
     except Exception as exc:
         log.exception("blocking run aborted: %s", type(exc).__name__)
         state.finish_reason = "error"
         text_parts.append(f"\n\n[stream error: {type(exc).__name__}]")
 
-    if not state.saw_any_text and state.finish_reason == "stop":
+    # Populate usage from RunResult after a clean turn.
+    if state.turn_ended_cleanly:
+        try:
+            run_result = await run.wait()
+            state.usage = _map_run_result_usage(run_result)
+        except Exception:
+            log.exception("run.wait() failed; usage will be omitted")
+
+    if not state.saw_any_text and state.finish_reason == "stop" and not cancelled:
         state.finish_reason = "error"
         log.error(
             "blocking run completed with no text; unknown events: %s",
