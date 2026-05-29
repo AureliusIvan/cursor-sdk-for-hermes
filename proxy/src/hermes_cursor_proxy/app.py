@@ -34,11 +34,15 @@ from . import sessions
 from .bridge import (
     StreamState,
     cursor_run_to_blocking,
+    cursor_stream_body_to_sse,
     cursor_stream_to_sse,
     latest_user_text,
     new_completion_id,
     render_initial_prompt,
     render_resume_text,
+    sse_chunk,
+    sse_finalize,
+    sse_role_opener,
     system_content_hash,
 )
 
@@ -96,6 +100,9 @@ class _BridgeStats:
     # Stream errors
     stream_died_total: int = 0
     session_poison_recoveries_total: int = 0
+    # Invisible cold-start replay: stream died before any content reached the
+    # client, so we recreated the agent and re-streamed. User saw no error.
+    replay_recoveries_total: int = 0
 
     # In-flight (best-effort; useful for soak-test correlation)
     requests_in_flight: int = 0
@@ -497,6 +504,7 @@ async def metrics() -> dict[str, Any]:
         "keepalive_last_ok_age_s": (now - stats.last_keepalive_ok_ts) if stats.last_keepalive_ok_ts else None,
         "stream_died_total": stats.stream_died_total,
         "session_poison_recoveries_total": stats.session_poison_recoveries_total,
+        "replay_recoveries_total": stats.replay_recoveries_total,
         "requests_in_flight": stats.requests_in_flight,
         "auth_cache_size": len(_AUTH_CACHE),
     }
@@ -797,12 +805,11 @@ async def chat_completions(req: Request) -> Any:
             )
             return await agent.send(send_text_retry, send_opts)
 
-    run = await _run_with_bridge_retry()
-
-    # Snapshot agent_id NOW — `agent` is rebound on retry/poison paths and
-    # the closure below resolves the name at call time. If anything between
-    # here and _persist_if_clean's execution raises after a rebind, we'd
-    # otherwise persist the wrong (possibly dead) agent_id.
+    # Initial snapshot of agent_id. `agent` may be rebound later by the
+    # retry/poison/replay paths; each of those paths re-snapshots these two
+    # via nonlocal. The initial assignment exists so that _persist_if_clean's
+    # finally block always has valid references even if the send() that lives
+    # inside gen() (streaming path) raises before stream body starts.
     final_agent = agent
     final_agent_id = agent.agent_id
 
@@ -842,10 +849,130 @@ async def chat_completions(req: Request) -> Any:
         # advisory — no protocol action expected.
         resp_headers["X-Hermes-System-Mutated"] = "ignored"
 
+    # --- invisible cold-start replay ---
+    # If the first stream attempt dies before any content reaches the client
+    # (Mode A: bridge generation mismatch; Mode B: Cursor server-side GC of
+    # idle agents), we forget the cached agent_id, cold-start a fresh agent,
+    # and re-stream. The client sees only added latency, never an error.
+    # Capped at ONE replay; a second failure surfaces normally.
+    async def _cold_start_replay() -> Any:
+        """Discard the current (broken) agent + cached mapping, create a
+        fresh agent on a live bridge, send the initial prompt, return a new
+        run handle.
+
+        Rebinds the outer ``agent`` / ``final_agent`` / ``final_agent_id`` so
+        _persist_if_clean closes and persists the NEW (replayed) handle, not
+        the broken original.
+        """
+        nonlocal agent, _resumed, sdk_client, final_agent, final_agent_id
+        app.state.stats.replay_recoveries_total += 1
+        log.warning(
+            "invisible_replay key=%s prior_agent_id=%s",
+            key[:12], getattr(agent, "agent_id", "?"),
+        )
+        await asyncio.to_thread(sessions.forget, key)
+        # Best-effort close of the (likely dead) prior agent handle.
+        try:
+            await agent.close()
+        except Exception:
+            pass
+        # Ensure bridge is alive before we try to create on it.
+        fresh_client = await _ensure_bridge_alive(app, cause="replay")
+        sdk_client = fresh_client
+        new_agent = await fresh_client.create_agent(
+            model=model_selection,
+            api_key=api_key,
+            local=LocalAgentOptions(cwd=str(request_cwd)),
+            name="hermes-session",
+        )
+        agent = new_agent
+        final_agent = new_agent
+        final_agent_id = new_agent.agent_id
+        _resumed = False
+        replay_send_text = render_initial_prompt(messages)
+        log.info(
+            "replay create agent_id=%s model=%s key=%s",
+            agent.agent_id, model_id, key[:12],
+        )
+        return await agent.send(replay_send_text, send_opts)
+
     if stream:
         async def gen():
+            # Rebind these via nonlocal: agent may be replaced by
+            # _run_with_bridge_retry's relaunch path or by _do_send_with_poison_guard
+            # below, in which case we need _persist_if_clean to close/persist the
+            # latest one — not the stale handle captured at function entry.
+            nonlocal final_agent, final_agent_id
             try:
-                async for chunk in cursor_stream_to_sse(run, state, req=req):
+                # TTFB optimization: emit the role-opener BEFORE awaiting the
+                # send() round-trip. The opener carries no content from `run`
+                # (just state.completion_id / model / created, all set above),
+                # so it's safe to ship eagerly. Clients see the assistant bubble
+                # open immediately while agent.send() runs in parallel —
+                # shaves the send() latency (~100–500ms) off perceived TTFB.
+                yield sse_role_opener(state)
+                try:
+                    run = await _run_with_bridge_retry()
+                except Exception as exc:
+                    # send() failed after retry + poison-guard. We've already
+                    # shipped the role-opener so a clean HTTP error response is
+                    # no longer possible — emit an in-stream error marker and
+                    # finalize. Pre-stream errors are rare in practice (auth
+                    # surfaces in /v1/models, bridge NetworkError already
+                    # retries inside _run_with_bridge_retry).
+                    log.warning(
+                        "send failed inside stream (%s) — emitting in-stream error",
+                        type(exc).__name__,
+                    )
+                    state.finish_reason = "error"
+                    yield sse_chunk(state, delta={
+                        "content": f"\n\n_[stream error: {type(exc).__name__}]_",
+                    })
+                    for chunk in sse_finalize(state):
+                        yield chunk
+                    return
+                # Re-snapshot after a successful send — retry/poison paths
+                # inside _run_with_bridge_retry may have rebound `agent`.
+                final_agent = agent
+                final_agent_id = agent.agent_id
+                # Attempt 1: original run.
+                async for chunk in cursor_stream_body_to_sse(run, state, req=req):
+                    yield chunk
+                # Replay path: only when body died before any content AND
+                # the client is still connected (no point replaying for a
+                # client that walked away).
+                if state.recoverable_failure:
+                    # Reset transient flags so attempt 2 is judged fresh.
+                    state.recoverable_failure = False
+                    state.stream_died = False
+                    try:
+                        replay_run = await _cold_start_replay()
+                    except Exception as exc:
+                        # Replay setup itself failed — surface a normal error.
+                        log.warning(
+                            "replay setup failed (%s) — surfacing original error",
+                            type(exc).__name__,
+                        )
+                        state.finish_reason = "error"
+                        yield sse_chunk(state, delta={
+                            "content": "\n\n_[stream error: NetworkError]_",
+                        })
+                    else:
+                        # _cold_start_replay() already rebound final_agent /
+                        # final_agent_id via nonlocal; nothing to do here.
+                        async for chunk in cursor_stream_body_to_sse(
+                            replay_run, state, req=req,
+                        ):
+                            yield chunk
+                        # If even the replay died early, surface it now —
+                        # we won't try a 3rd time.
+                        if state.recoverable_failure:
+                            state.finish_reason = "error"
+                            yield sse_chunk(state, delta={
+                                "content": "\n\n_[stream error: NetworkError]_",
+                            })
+                # Finalize once, regardless of replay path.
+                for chunk in sse_finalize(state):
                     yield chunk
             finally:
                 await _persist_if_clean()
@@ -862,8 +989,46 @@ async def chat_completions(req: Request) -> Any:
             headers=stream_headers,
         )
 
+    # --- blocking path with replay ---
+    # Send synchronously here: blocking clients receive a single JSON payload
+    # and have no notion of TTFB, so we keep the original ordering and let any
+    # send() error surface as a real HTTP error response (vs. the streaming
+    # path which has to embed errors mid-stream because the role-opener has
+    # already been shipped).
+    run = await _run_with_bridge_retry()
+    final_agent = agent
+    final_agent_id = agent.agent_id
     try:
         payload = await cursor_run_to_blocking(run, state, req=req)
+        if state.recoverable_failure:
+            state.recoverable_failure = False
+            state.stream_died = False
+            try:
+                replay_run = await _cold_start_replay()
+                # _cold_start_replay() already rebound final_agent /
+                # final_agent_id via nonlocal.
+                payload = await cursor_run_to_blocking(replay_run, state, req=req)
+            except Exception as exc:
+                log.warning(
+                    "blocking replay failed (%s) — returning error payload",
+                    type(exc).__name__,
+                )
+                state.finish_reason = "error"
+                # Synthesize a minimal error payload mirroring bridge.py's shape.
+                payload = {
+                    "id": state.completion_id,
+                    "object": "chat.completion",
+                    "created": state.created,
+                    "model": state.model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant",
+                                    "content": "[stream error: NetworkError]"},
+                        "finish_reason": "error",
+                    }],
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0,
+                              "total_tokens": 0},
+                }
     finally:
         await _persist_if_clean()
     return JSONResponse(payload, headers=resp_headers)

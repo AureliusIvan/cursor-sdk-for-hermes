@@ -114,15 +114,34 @@ Valid `thinking` values for Composer: `"low" | "medium" | "high"`. Unknown value
 
 The local-mode bridge subprocess (`AsyncClient.launch_bridge`) dies silently under load with `RemoteProtocolError: peer closed connection without sending complete message body (incomplete chunked read)`. After death every SDK call raises `NetworkError: All connection attempts failed`. There is no automatic recovery in the SDK.
 
-The proxy in this repo handles this with three layers, all in `app.py`:
+### Two distinct failure modes (the old single-cause framing was wrong)
+
+Log analysis on a soak-tested bridge showed stream death happens in two structurally different ways. They look identical in `/metrics` (both increment `bridge_relaunches_total`) but have different root causes:
+
+**Mode A — bridge-generation mismatch on resume.** When the bridge relaunches, the new process has no in-memory state for any `agent_id` the old process created. But `sessions.db` still holds those mappings. The next ~N requests that hit Resume on those stale IDs get HTTP 200 from `agent.send()` (the bridge accepts the call) then `RemoteProtocolError` ~300–1000ms later when it tries to actually replay state it doesn't have. Observed cluster: 1 relaunch → 3 stream deaths in 36s, each on an agent born in a now-dead generation.
+
+**Mode B — same-bridge resume of an idle agent.** Bridge process unchanged, agent had been idle ~60–90s, resume dies ~800ms after Send returns 200. Likely Cursor server-side GC of dormant agents. Can't be prevented from the client side.
+
+Both modes share the diagnostic signature: `Send` succeeds → stream raises `NetworkError` very fast (well under any reasonable token-generation budget). The discriminator is whether the bridge generation changed since the cached agent was created.
+
+### The four-layer defense in `app.py`
 
 1. **Background keepalive** (`_bridge_keepalive_loop`): `client.ping()` every 10s with a 2s timeout. On failure, calls `_ensure_bridge_alive` to relaunch. Verified empirically that this *masks* (not prevents) bridge deaths — see `/metrics` output: under back-to-back load you'll see `bridge_relaunches_total` climb.
-2. **Per-request retry** (`_run_with_bridge_retry`): catches `NetworkError("All connection attempts failed")` from `agent.send()`, relaunches, retries once.
+2. **Per-request bridge-NetworkError retry** (`_run_with_bridge_retry`): catches `NetworkError("All connection attempts failed")` from `agent.send()`, relaunches, retries once.
 3. **Per-request cold-create retry**: same wrapping around `client.create_agent` for the path where bridge dies *between* requests.
+4. **Invisible cold-start replay** (`_cold_start_replay`, added in Opsi 4): when `run.stream()` dies mid-flight BEFORE any content reached the client (only the empty role-opener was sent), the proxy forgets the cached `agent_id`, ensures a live bridge, creates a fresh agent, sends the initial prompt, and resumes streaming on the new run. The client sees only ~3–4s of added latency, never an error marker. This covers BOTH Mode A and Mode B because both die before any token is generated. Capped at one replay; a second failure surfaces normally.
 
-What this does NOT cover: bridge death **inside** the `run.stream()` loop. By the time the iterator raises, we've already started sending bytes to the HTTP client; we can't replay. The proxy:
+The replay gate is `state.saw_any_text == False`. After even one content chunk reaches the client, replay would corrupt their view, so we fall back to emitting `_[stream error: NetworkError]_` inline (the pre-Opsi-4 behavior).
+
+Counters that distinguish the layers in `/metrics`:
+- `stream_died_total` — visible failures (no replay possible because content already shipped)
+- `replay_recoveries_total` — invisible recoveries (Opsi 4 caught a Mode A or Mode B)
+- `bridge_relaunches_total` — bridge process restarts (with `bridge_last_relaunch_cause` ∈ `keepalive | request-create | request-send | replay`)
+
+In production validation, 2 organic bridge deaths during an 11-check integration test were fully masked by layer 4 — `replay_recoveries_total=2`, `stream_died_total=0`, all 11 user-visible checks passed.
+
+What still NOT covered: bridge death mid-stream AFTER content has been yielded. The user sees `_[stream error: NetworkError]_` appended and `finish_reason=error`. The proxy still:
 - sets `state.stream_died = True`
-- emits an inline error marker (or just `finish_reason="error"`)
 - calls `sessions.forget(key)` in `_persist_if_clean` so the next turn cold-starts cleanly
 
 Bridge keepalive ping (`client.ping()`) is the cheapest health probe. Don't use `client.me()` for this purpose — it's a real API call that bills against your quota.
@@ -197,6 +216,43 @@ Three things this gets right:
 - The cancelled task is **awaited** before returning — without this, CPython logs `Task was destroyed but it is pending` and abandoned coroutine state leaks.
 - `asyncio.CancelledError` is `BaseException` (not `Exception`) in 3.8+, so it propagates *through* an `except Exception` block cleanly to the outer `except CancelledError`.
 
+### Replay-aware streaming composition (Opsi 4)
+
+The `cursor_stream_to_sse` monolith was split into three primitives so the caller can drive a one-shot replay loop without double-emitting the role-opener or the finalize frames:
+
+```python
+# bridge.py
+def sse_role_opener(state) -> str: ...                   # exactly one per HTTP response
+async def cursor_stream_body_to_sse(run, state, req): ...# body only; sets state.recoverable_failure on early death
+def sse_finalize(state) -> Iterable[str]: ...            # usage + finish + [DONE]
+async def cursor_stream_to_sse(run, state, req): ...     # backward-compatible composite of the three
+```
+
+`cursor_stream_body_to_sse` is the only one that can set `state.recoverable_failure`. It does so when (a) the stream raises and (b) `state.saw_any_text` is still False. Otherwise it falls back to the legacy behaviour of emitting an inline `_[stream error: ...]_` and setting `finish_reason="error"`.
+
+Caller pattern in `app.py:create_chat_completion`:
+
+```python
+yield sse_role_opener(state)
+async for chunk in cursor_stream_body_to_sse(run, state, req=req):
+    yield chunk
+if state.recoverable_failure:
+    state.recoverable_failure = False
+    state.stream_died = False
+    replay_run = await _cold_start_replay()  # forget, fresh agent, send initial prompt
+    async for chunk in cursor_stream_body_to_sse(replay_run, state, req=req):
+        yield chunk
+    if state.recoverable_failure:           # second failure surfaces normally
+        state.finish_reason = "error"
+        yield sse_chunk(state, delta={"content": "\n\n_[stream error: NetworkError]_"})
+for chunk in sse_finalize(state):           # finalize exactly once, even on replay
+    yield chunk
+```
+
+`_cold_start_replay()` rebinds `final_agent` and `final_agent_id` via `nonlocal` so `_persist_if_clean()` records the NEW agent (the original handle has already been best-effort closed). Without the nonlocal rebind, the next turn would resume into the dead agent_id we just discarded.
+
+The blocking path mirrors this — `cursor_run_to_blocking` returns `{}` placeholder when `recoverable_failure` is set; the caller checks the flag, runs `_cold_start_replay()`, calls `cursor_run_to_blocking` again with the new run, and uses that payload.
+
 ### Processing message events
 
 ```python
@@ -254,12 +310,16 @@ When you do upgrade:
 
 ## 8. Where things live in this repo
 
-- `proxy/src/hermes_cursor_proxy/app.py` — FastAPI app, lifespan, retry logic, observability counters, /health, /metrics.
-- `proxy/src/hermes_cursor_proxy/bridge.py` — Event translation, token estimation, system-prompt drift detection.
+- `proxy/src/hermes_cursor_proxy/app.py` — FastAPI app, lifespan, retry logic, `_cold_start_replay()` for invisible recovery, observability counters, /health, /metrics.
+- `proxy/src/hermes_cursor_proxy/bridge.py` — Event translation, token estimation, system-prompt drift detection, and the three streaming primitives: `sse_role_opener`, `cursor_stream_body_to_sse` (replay-aware), `sse_finalize`. `cursor_stream_to_sse` is the backward-compat composite.
 - `proxy/src/hermes_cursor_proxy/sessions.py` — sqlite-backed `key → agent_id` map with system_hash column.
 - `scripts/test-sdk-contract.sh` — The four-assertion contract test against the live SDK.
-- `scripts/test-roundtrip.sh` — Eleven-check HTTP integration test against the running proxy.
+- `scripts/test-roundtrip.sh` — Eleven-check HTTP integration test against the running proxy. Has caught organic Mode A failures during validation runs — they now show up as `replay_recoveries_total` increments rather than test failures.
 - `model-providers/cursor-composer/__init__.py` — The Hermes `ProviderProfile` declaration.
+
+`StreamState` (in `bridge.py`) carries two failure-mode flags worth knowing:
+- `stream_died` — bridge died mid-stream; caller's `_persist_if_clean` should forget the cached agent_id.
+- `recoverable_failure` — same death but BEFORE any content reached the client; caller can transparently cold-start and replay.
 
 ## 9. Inspect-the-SDK reflex
 

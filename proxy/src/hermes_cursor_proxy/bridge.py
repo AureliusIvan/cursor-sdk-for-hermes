@@ -20,7 +20,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterable
 
 log = logging.getLogger("hermes-cursor-proxy.bridge")
 
@@ -182,6 +182,11 @@ class StreamState:
     # app.py checks this in _persist_if_clean and calls sessions.forget(key)
     # so the next request doesn't try to resume a dead agent_id.
     stream_died: bool = False
+    # Set when the stream died BEFORE any content reached the client (only the
+    # empty role-opener was sent). app.py can transparently cold-start a fresh
+    # agent and re-stream — the user never sees an error. Reset to False after
+    # the replay attempt so we don't loop.
+    recoverable_failure: bool = False
 
 
 def new_completion_id() -> str:
@@ -421,19 +426,37 @@ def _estimate_usage(input_text: str, output_text: str) -> dict[str, int]:
     }
 
 
-async def cursor_stream_to_sse(
+def sse_role_opener(state: StreamState) -> str:
+    """The first SSE chunk in any /chat/completions stream — empty role frame.
+
+    Emitted exactly once per HTTP response, even when the underlying run is
+    replayed (see cursor_stream_body_to_sse). Factored out so callers driving
+    a replay loop can emit it before the first body attempt and then NOT
+    re-emit on replay.
+    """
+    return sse_chunk(state, delta={"role": "assistant", "content": ""})
+
+
+async def cursor_stream_body_to_sse(
     run, state: StreamState, req: Any = None
 ) -> AsyncIterator[str]:
-    """Iterate a cursor_sdk AsyncRun and yield OpenAI SSE chunks.
+    """Iterate a cursor_sdk AsyncRun and yield body SSE chunks only.
 
-    Args:
-        run: cursor_sdk AsyncRun instance.
-        state: mutable StreamState accumulator.
-        req: optional FastAPI Request; when provided, disconnection is polled
-            every ~1 s and triggers ``run.cancel()``.
+    Does NOT emit the role-opener (caller's responsibility) and does NOT emit
+    the finalize chunks (usage + finish + [DONE]). Use ``sse_role_opener`` and
+    ``sse_finalize`` around this when driving a single attempt; use a replay
+    loop in the caller to retry the body when ``state.recoverable_failure``
+    is set after this function returns.
+
+    On stream death with no content yielded (only the role-opener was sent),
+    sets ``state.recoverable_failure`` and returns without emitting any error
+    marker — the caller decides whether to replay or finalize.
+
+    On stream death after content was yielded, falls back to the original
+    behaviour: emits a brief inline ``_[stream error: ...]_`` marker so the
+    user sees *something*. Replay is unsafe at that point (the client has
+    already received partial content).
     """
-    yield sse_chunk(state, delta={"role": "assistant", "content": ""})
-
     cancelled = False
     try:
         async for kind, ev in _iter_with_keepalive(run, req=req):
@@ -462,30 +485,41 @@ async def cursor_stream_to_sse(
             state.turn_ended_cleanly = True
     except Exception as exc:
         log.exception("stream aborted: %s", type(exc).__name__)
-        state.finish_reason = "error"
         state.stream_died = True
-        # Surface a brief error annotation so the user sees *something*.
+        if not state.saw_any_text:
+            # Only the role-opener was sent — the caller can transparently
+            # cold-start a fresh agent and re-stream. Don't poison `state`
+            # with finish_reason=error yet (replay may succeed) and don't
+            # emit a visible error marker.
+            state.recoverable_failure = True
+            return
+        # Already streamed some content; replay would corrupt the client's
+        # view. Surface a brief annotation so the user sees *something*.
+        state.finish_reason = "error"
         yield sse_chunk(state, delta={"content": f"\n\n_[stream error: {type(exc).__name__}]_"})
 
-    # We don't call ``await run.wait()`` here.
-    #
-    # Original reason: doing so killed the bridge subprocess (NetworkError
-    # on wait(), then "All connection attempts failed" on every subsequent
-    # request). The contract test (scripts/test-sdk-contract.sh check `c`)
-    # now shows that's no longer reproducible on a freshly-launched bridge —
-    # wait() returns cleanly. But there's still no value in calling it:
-    # RunResult carries only {status, duration_ms, result, git, created_at}
-    # with no token counts. The tiktoken estimate below is strictly better.
-    # Revisit only if cursor-sdk adds token counts to RunResult.
 
-    # Populate usage via local estimation.
+def sse_finalize(state: StreamState) -> Iterable[str]:
+    """Yield the trailing SSE frames after the body iterator has finished.
+
+    Emits at most three frames: optional usage chunk (if include_usage),
+    the finish_reason chunk, and the [DONE] sentinel. Mirrors the finalize
+    section of the pre-refactor ``cursor_stream_to_sse``.
+
+    Always run this exactly once per HTTP response, even when the body was
+    replayed. The caller should NOT call this if the body's
+    ``recoverable_failure`` led to a replay that ALSO failed — they should
+    instead emit a final error marker themselves.
+    """
+    # Populate usage via local estimation (see _estimate_usage for the
+    # rationale on not calling run.wait()).
     if state.include_usage and state.turn_ended_cleanly:
         state.usage = _estimate_usage(state.input_text, state.output_text)
 
     # Empty-response guard: if cursor renamed events, we may have streamed
     # zero text but still seen turn-ended. Flag that as an error so Hermes
     # doesn't silently accept a blank assistant reply.
-    if not state.saw_any_text and state.finish_reason == "stop" and not cancelled:
+    if not state.saw_any_text and state.finish_reason == "stop":
         state.finish_reason = "error"
         log.error(
             "stream completed with no text; unknown events: %s",
@@ -508,6 +542,27 @@ async def cursor_stream_to_sse(
 
     yield sse_chunk(state, finish_reason=state.finish_reason)
     yield sse_done()
+
+
+async def cursor_stream_to_sse(
+    run, state: StreamState, req: Any = None
+) -> AsyncIterator[str]:
+    """Backward-compatible composite: role-opener + body + finalize.
+
+    For callers that don't drive a replay loop (e.g. tests, simple clients).
+    The replay-aware path in app.py composes the three primitives directly.
+    Note: ``state.recoverable_failure`` is treated as a terminal error here,
+    since this composite has no way to cold-start a fresh agent.
+    """
+    yield sse_role_opener(state)
+    async for chunk in cursor_stream_body_to_sse(run, state, req=req):
+        yield chunk
+    if state.recoverable_failure:
+        # No replay possible from this entrypoint — surface the error.
+        state.finish_reason = "error"
+        yield sse_chunk(state, delta={"content": "\n\n_[stream error: NetworkError]_"})
+    for chunk in sse_finalize(state):
+        yield chunk
 
 
 async def cursor_run_to_blocking(
@@ -549,8 +604,15 @@ async def cursor_run_to_blocking(
             state.turn_ended_cleanly = True
     except Exception as exc:
         log.exception("blocking run aborted: %s", type(exc).__name__)
-        state.finish_reason = "error"
         state.stream_died = True
+        if not state.saw_any_text:
+            # No content reached us yet — caller can cold-start a fresh
+            # agent and call this function again with the new run. Return
+            # immediately so the caller can decide; we'd otherwise poison
+            # finish_reason via the empty-response guard below.
+            state.recoverable_failure = True
+            return {}  # placeholder; caller MUST check state.recoverable_failure first
+        state.finish_reason = "error"
         text_parts.append(f"\n\n[stream error: {type(exc).__name__}]")
 
     # See the matching comment in cursor_stream_to_sse for why we don't

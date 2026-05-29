@@ -5,3 +5,6 @@ __pycache__/
 *.log
 proxy/sessions.db
 proxy/sessions.db-*
+
+# build artifacts
+*.egg-info/
