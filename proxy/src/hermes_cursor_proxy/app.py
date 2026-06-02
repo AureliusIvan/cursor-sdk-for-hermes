@@ -610,23 +610,47 @@ async def chat_completions(req: Request) -> Any:
     # Resolve reasoning_effort once — needed for both create and resume paths.
     _VALID_REASONING_EFFORTS = {"low", "medium", "high"}
     reasoning_effort = body.get("reasoning_effort")
-    model_params: list[ModelParameterValue] | None = None
+    model_params: list[ModelParameterValue] = []
     if reasoning_effort is not None:
         if reasoning_effort in _VALID_REASONING_EFFORTS:
-            model_params = [ModelParameterValue(id="thinking", value=reasoning_effort)]
+            model_params.append(ModelParameterValue(id="thinking", value=reasoning_effort))
             log.info("reasoning_effort=%s → ModelParameterValue(thinking)", reasoning_effort)
         else:
             log.info("unknown reasoning_effort=%r — ignoring", reasoning_effort)
 
+    # Cursor exposes one SDK model id (`composer-2.5`) with a `fast` param.
+    # Default is fast=true (bills as composer-2.5-fast). Hermes users picking
+    # `composer-2.5` expect Standard — force fast=false unless they asked for
+    # the legacy alias `composer-fast`.
+    if model_id == "composer-fast":
+        model_id = "composer-2.5"
+        model_params.append(ModelParameterValue(id="fast", value="true"))
+    elif model_id == "composer-2.5":
+        model_params.append(ModelParameterValue(id="fast", value="false"))
+
+    billing_model = (
+        "composer-2.5-fast"
+        if any(p.id == "fast" and str(p.value).lower() == "true" for p in model_params)
+        else model_id
+    )
+
     # Build the ModelSelection used for both create and every send().
-    model_selection = (
-        ModelSelection(id=model_id, params=model_params)
-        if model_params is not None
-        else ModelSelection(id=model_id)
+    model_selection = ModelSelection(
+        id=model_id,
+        params=model_params or None,
     )
 
     key = sessions.conv_key(messages)
     cached_agent_id = await asyncio.to_thread(sessions.get, key)
+    cached_model = await asyncio.to_thread(sessions.get_model, key) if cached_agent_id else None
+    if cached_agent_id and cached_model and cached_model != billing_model:
+        log.info(
+            "billing tier changed %s → %s; dropping cached agent",
+            cached_model,
+            billing_model,
+        )
+        await asyncio.to_thread(sessions.forget, key)
+        cached_agent_id = None
 
     # Detect mid-session system-prompt drift. We compute the current request's
     # system hash, compare to the one stored at cold-start, and propagate a
@@ -703,12 +727,12 @@ async def chat_completions(req: Request) -> Any:
                 name="hermes-session",
             )
         send_text = render_initial_prompt(messages)
-        log.info("create agent_id=%s model=%s cwd=%s key=%s", agent.agent_id, model_id, request_cwd, key[:12])
+        log.info("create agent_id=%s model=%s cwd=%s key=%s", agent.agent_id, billing_model, request_cwd, key[:12])
         _resumed = False
 
     state = StreamState(
         completion_id=new_completion_id(),
-        model=model_id,
+        model=billing_model,
         created=int(time.time()),
         include_usage=include_usage,
     )
@@ -825,7 +849,7 @@ async def chat_completions(req: Request) -> Any:
             # cold-start, not from prior turn.
             sys_hash_to_store = current_system_hash if not _resumed else ""
             await asyncio.to_thread(
-                sessions.put, key, final_agent_id, model_id, sys_hash_to_store,
+                sessions.put, key, final_agent_id, billing_model, sys_hash_to_store,
             )
         elif state.stream_died and cached_agent_id is not None:
             # Bridge died mid-stream. The agent we just used (resumed or

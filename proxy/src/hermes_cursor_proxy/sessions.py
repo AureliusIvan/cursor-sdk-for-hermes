@@ -139,6 +139,18 @@ def get(key: str) -> str | None:
     return row[0] if row else None
 
 
+def get_model(key: str) -> str | None:
+    """Billing label stored at cold-start (e.g. composer-2.5 vs composer-2.5-fast)."""
+    if _disabled():
+        return None
+    conn = _conn()
+    with _LOCK:
+        row = conn.execute(
+            "SELECT model FROM sessions WHERE key = ?", (key,)
+        ).fetchone()
+    return row[0] if row and row[0] else None
+
+
 def get_system_hash(key: str) -> str | None:
     """Return the system_hash recorded at this conversation's cold-start, or None."""
     if _disabled():
