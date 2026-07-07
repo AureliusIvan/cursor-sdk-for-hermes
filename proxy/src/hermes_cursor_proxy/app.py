@@ -66,7 +66,9 @@ _AUTH_CACHE: collections.OrderedDict[str, tuple[bool, float]] = collections.Orde
 _AUTH_CACHE_TTL = 60.0
 _AUTH_CACHE_MAX = 256
 
-_ALLOWED_MODELS = ("composer-2.5", "composer-fast")
+# Dynamic model list — populated from cursor-sdk at startup, falls back to
+# these two on failure. The live list is held in app.state.dynamic_models.
+_DEFAULT_MODELS = ("composer-2.5", "composer-fast")
 _STRICT_MODELS = os.environ.get("HERMES_CURSOR_PROXY_STRICT_MODELS", "").strip() in ("1", "true", "yes")
 
 # ---- bridge auto-relaunch ------------------------------------------------
@@ -270,6 +272,19 @@ async def lifespan(app: FastAPI):
     app.state.sdk_client = client
     app.state.cwd = cwd
     app.state.workspace_allowlist = allowlist
+
+    # Fetch the live model catalogue from cursor-sdk. Falls back to
+    # _DEFAULT_MODELS if the bridge/API is unreachable at startup.
+    dynamic_models: list[str] = list(_DEFAULT_MODELS)
+    try:
+        sdk_models = await client.models.list(api_key=os.environ.get("CURSOR_API_KEY", "").strip())
+        dynamic_models = [m.id for m in sdk_models if m.id]
+        if not dynamic_models:
+            dynamic_models = list(_DEFAULT_MODELS)
+        log.info("fetched %d models from cursor-sdk: %s", len(dynamic_models), dynamic_models[:5])
+    except Exception:
+        log.warning("failed to fetch models from cursor-sdk; using defaults", exc_info=True)
+    app.state.dynamic_models = dynamic_models
     stats.bridge_launches_total = 1
     stats.current_bridge_started_ts = time.time()
     keepalive_task = asyncio.create_task(_bridge_keepalive_loop(app))
@@ -564,11 +579,12 @@ async def list_models(req: Request) -> Any:
         return _openai_error(401, "AuthenticationError", "authentication_error")
 
     now = int(time.time())
+    models = getattr(app.state, "dynamic_models", list(_DEFAULT_MODELS))
     return JSONResponse({
         "object": "list",
         "data": [
             {"id": m, "object": "model", "created": now, "owned_by": "cursor"}
-            for m in _ALLOWED_MODELS
+            for m in models
         ],
     })
 
@@ -585,7 +601,8 @@ async def chat_completions(req: Request) -> Any:
         raise HTTPException(400, "messages must be a non-empty list")
 
     model_id = body.get("model") or "composer-2.5"
-    if model_id not in _ALLOWED_MODELS:
+    allowed = getattr(app.state, "dynamic_models", list(_DEFAULT_MODELS))
+    if model_id not in allowed:
         if _STRICT_MODELS:
             raise HTTPException(400, f"unknown model: {model_id}")
         log.info("non-standard model requested: %s", model_id)
