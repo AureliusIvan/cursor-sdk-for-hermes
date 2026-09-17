@@ -34,6 +34,7 @@ from typing import Any, Iterable
 log = logging.getLogger("hermes-cursor-proxy.sessions")
 
 _DEFAULT_HOME = Path.home() / ".cache" / "hermes-cursor-proxy"
+MODEL_SCHEMA_VERSION = 1
 _LOCK = threading.Lock()
 _CONN: sqlite3.Connection | None = None
 
@@ -75,15 +76,26 @@ def _conn() -> sqlite3.Connection:
             "  key TEXT PRIMARY KEY,"
             "  agent_id TEXT NOT NULL,"
             "  model TEXT,"
+            "  model_version INTEGER,"
             "  updated_at INTEGER NOT NULL"
             ")"
         )
-        # Idempotent column upgrade for system_hash. ALTER TABLE ADD COLUMN
-        # on sqlite either succeeds or raises OperationalError; both are fine.
+        # Idempotent column upgrade for model_version. Existing rows have a
+        # NULL version and are treated as legacy entries by the billing-tier
+        # migration in app.py.
+        try:
+            conn.execute("ALTER TABLE sessions ADD COLUMN model_version INTEGER")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name: model_version" not in str(exc).lower():
+                raise
+        # Idempotent column upgrade for system_hash. Only the expected
+        # duplicate-column error is suppressed; other database failures must
+        # reach the caller.
         try:
             conn.execute("ALTER TABLE sessions ADD COLUMN system_hash TEXT")
-        except sqlite3.OperationalError:
-            pass  # already exists
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name: system_hash" not in str(exc).lower():
+                raise
         try:
             os.chmod(db, 0o600)
         except OSError:
@@ -139,6 +151,31 @@ def get(key: str) -> str | None:
     return row[0] if row else None
 
 
+def get_state(key: str) -> tuple[str | None, str | None, int | None]:
+    """Return an atomic snapshot of the cached agent and billing metadata."""
+    if _disabled():
+        return None, None, None
+    conn = _conn()
+    with _LOCK:
+        row = conn.execute(
+            "SELECT agent_id, model, model_version FROM sessions WHERE key = ?",
+            (key,),
+        ).fetchone()
+    return (row[0], row[1], row[2]) if row else (None, None, None)
+
+
+def get_model(key: str) -> str | None:
+    """Billing label stored at cold-start (e.g. composer-2.5 vs composer-2.5-fast)."""
+    if _disabled():
+        return None
+    conn = _conn()
+    with _LOCK:
+        row = conn.execute(
+            "SELECT model FROM sessions WHERE key = ?", (key,)
+        ).fetchone()
+    return row[0] if row and row[0] else None
+
+
 def get_system_hash(key: str) -> str | None:
     """Return the system_hash recorded at this conversation's cold-start, or None."""
     if _disabled():
@@ -164,14 +201,15 @@ def put(key: str, agent_id: str, model: str | None = None,
         # overwrite a real stored hash and permanently disable drift
         # detection for the conversation.
         conn.execute(
-            "INSERT INTO sessions(key, agent_id, model, system_hash, updated_at) "
-            "VALUES (?, ?, ?, NULLIF(?, ''), ?) "
+            "INSERT INTO sessions(key, agent_id, model, model_version, system_hash, updated_at) "
+            "VALUES (?, ?, ?, ?, NULLIF(?, ''), ?) "
             "ON CONFLICT(key) DO UPDATE SET "
             "  agent_id = excluded.agent_id, "
             "  model = excluded.model, "
+            "  model_version = excluded.model_version, "
             "  system_hash = COALESCE(NULLIF(excluded.system_hash, ''), sessions.system_hash), "
             "  updated_at = excluded.updated_at",
-            (key, agent_id, model, system_hash, int(time.time())),
+            (key, agent_id, model, MODEL_SCHEMA_VERSION, system_hash, int(time.time())),
         )
 
 

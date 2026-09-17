@@ -75,6 +75,84 @@ _STRICT_MODELS = os.environ.get("HERMES_CURSOR_PROXY_STRICT_MODELS", "").strip()
 # and then inherit the fresh client.
 _bridge_relaunch_lock = asyncio.Lock()
 
+# Requests for the same conversation must not race a cache migration, agent
+# resume, or clean-turn write. Keep one lock per active conversation and a
+# reference count so idle locks do not accumulate indefinitely.
+_conversation_locks: dict[str, asyncio.Lock] = {}
+_conversation_lock_users: dict[str, int] = {}
+
+
+@dataclass
+class _ConversationLockLease:
+    key: str
+    lock: asyncio.Lock
+    released: bool = False
+
+
+async def _acquire_conversation_lock(key: str) -> _ConversationLockLease:
+    # All callers run on the proxy's single asyncio event-loop thread. Keep
+    # the map update free of awaits so cancellation cannot interrupt it.
+    lock = _conversation_locks.setdefault(key, asyncio.Lock())
+    _conversation_lock_users[key] = _conversation_lock_users.get(key, 0) + 1
+    try:
+        await lock.acquire()
+    except BaseException:
+        _drop_conversation_lock_user(key, lock)
+        raise
+    return _ConversationLockLease(key, lock)
+
+
+def _drop_conversation_lock_user(key: str, lock: asyncio.Lock) -> None:
+    if _conversation_locks.get(key) is not lock:
+        return
+    users = _conversation_lock_users.get(key)
+    if users is None:
+        return
+    users -= 1
+    if users:
+        _conversation_lock_users[key] = users
+    else:
+        _conversation_lock_users.pop(key, None)
+        _conversation_locks.pop(key, None)
+
+
+def _release_conversation_lock(lease: _ConversationLockLease) -> None:
+    if lease.released:
+        return
+    lease.released = True
+    if lease.lock.locked():
+        lease.lock.release()
+    _drop_conversation_lock_user(lease.key, lease.lock)
+
+
+class _ConversationLockedStreamingResponse(StreamingResponse):
+    """Release a conversation lease even when ASGI send() disconnects."""
+
+    def __init__(self, response: StreamingResponse, lease: _ConversationLockLease) -> None:
+        super().__init__(
+            response.body_iterator,
+            status_code=response.status_code,
+            media_type=response.media_type,
+            background=response.background,
+        )
+        # Preserve the exact headers, including repeated headers, from the
+        # response built by the chat handler.
+        self.raw_headers = response.raw_headers
+        self._conversation_lease = lease
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                close = getattr(self.body_iterator, "aclose", None)
+                if close is not None:
+                    await close()
+            except Exception:
+                log.exception("stream body cleanup failed")
+            finally:
+                _release_conversation_lock(self._conversation_lease)
+
 
 # ---- observability counters ----------------------------------------------
 # Module-level so /metrics, /health, and the lifespan can read them without
@@ -575,6 +653,33 @@ async def list_models(req: Request) -> Any:
 
 @app.post("/v1/chat/completions")
 async def chat_completions(req: Request) -> Any:
+    body = await req.json()
+    if not isinstance(body, dict):
+        return await _chat_completions(req)
+    messages = body.get("messages") or []
+    if (
+        not isinstance(messages, list)
+        or not messages
+        or not all(isinstance(message, dict) for message in messages)
+    ):
+        return await _chat_completions(req)
+
+    key = sessions.conv_key(messages)
+    conversation_lease = await _acquire_conversation_lock(key)
+    try:
+        response = await _chat_completions(req)
+    except BaseException:
+        _release_conversation_lock(conversation_lease)
+        raise
+
+    if isinstance(response, StreamingResponse):
+        return _ConversationLockedStreamingResponse(response, conversation_lease)
+    else:
+        _release_conversation_lock(conversation_lease)
+    return response
+
+
+async def _chat_completions(req: Request) -> Any:
     sdk_client: AsyncClient | None = getattr(app.state, "sdk_client", None)
     if sdk_client is None:
         return _openai_error(503, "proxy starting, retry shortly", "internal_error")
@@ -610,23 +715,52 @@ async def chat_completions(req: Request) -> Any:
     # Resolve reasoning_effort once — needed for both create and resume paths.
     _VALID_REASONING_EFFORTS = {"low", "medium", "high"}
     reasoning_effort = body.get("reasoning_effort")
-    model_params: list[ModelParameterValue] | None = None
+    model_params: list[ModelParameterValue] = []
     if reasoning_effort is not None:
         if reasoning_effort in _VALID_REASONING_EFFORTS:
-            model_params = [ModelParameterValue(id="thinking", value=reasoning_effort)]
+            model_params.append(ModelParameterValue(id="thinking", value=reasoning_effort))
             log.info("reasoning_effort=%s → ModelParameterValue(thinking)", reasoning_effort)
         else:
             log.info("unknown reasoning_effort=%r — ignoring", reasoning_effort)
 
+    # Cursor exposes one SDK model id (`composer-2.5`) with a `fast` param.
+    # Default is fast=true (bills as composer-2.5-fast). Hermes users picking
+    # `composer-2.5` expect Standard — force fast=false unless they asked for
+    # the legacy alias `composer-fast`.
+    if model_id == "composer-fast":
+        model_id = "composer-2.5"
+        model_params.append(ModelParameterValue(id="fast", value="true"))
+    elif model_id == "composer-2.5":
+        model_params.append(ModelParameterValue(id="fast", value="false"))
+
+    billing_model = (
+        "composer-2.5-fast"
+        if any(p.id == "fast" and str(p.value).lower() == "true" for p in model_params)
+        else model_id
+    )
+
     # Build the ModelSelection used for both create and every send().
-    model_selection = (
-        ModelSelection(id=model_id, params=model_params)
-        if model_params is not None
-        else ModelSelection(id=model_id)
+    model_selection = ModelSelection(
+        id=model_id,
+        params=model_params or None,
     )
 
     key = sessions.conv_key(messages)
-    cached_agent_id = await asyncio.to_thread(sessions.get, key)
+    cached_agent_id, cached_model, cached_model_version = await asyncio.to_thread(
+        sessions.get_state, key,
+    )
+    if cached_agent_id and (
+        cached_model_version != sessions.MODEL_SCHEMA_VERSION
+        or cached_model != billing_model
+    ):
+        log.info(
+            "legacy or changed billing tier (%s, version=%s → %s); dropping cached agent",
+            cached_model,
+            cached_model_version,
+            billing_model,
+        )
+        await asyncio.to_thread(sessions.forget, key)
+        cached_agent_id = None
 
     # Detect mid-session system-prompt drift. We compute the current request's
     # system hash, compare to the one stored at cold-start, and propagate a
@@ -703,12 +837,12 @@ async def chat_completions(req: Request) -> Any:
                 name="hermes-session",
             )
         send_text = render_initial_prompt(messages)
-        log.info("create agent_id=%s model=%s cwd=%s key=%s", agent.agent_id, model_id, request_cwd, key[:12])
+        log.info("create agent_id=%s model=%s cwd=%s key=%s", agent.agent_id, billing_model, request_cwd, key[:12])
         _resumed = False
 
     state = StreamState(
         completion_id=new_completion_id(),
-        model=model_id,
+        model=billing_model,
         created=int(time.time()),
         include_usage=include_usage,
     )
@@ -825,7 +959,7 @@ async def chat_completions(req: Request) -> Any:
             # cold-start, not from prior turn.
             sys_hash_to_store = current_system_hash if not _resumed else ""
             await asyncio.to_thread(
-                sessions.put, key, final_agent_id, model_id, sys_hash_to_store,
+                sessions.put, key, final_agent_id, billing_model, sys_hash_to_store,
             )
         elif state.stream_died and cached_agent_id is not None:
             # Bridge died mid-stream. The agent we just used (resumed or
